@@ -440,16 +440,21 @@ inline int lctx_group_tiles(int rows, int capacity) noexcept {
 // When `positions` is non-null, also computes the proportional 96-CTA dispatch table per tile.
 inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
                                   LctxQueryGroups* out, int max_tiles,
+                                  int begin = 0, int end = INT32_MAX,
                                   const int32_t* positions = nullptr) noexcept {
     const int tiles = lctx_group_tiles(rows, capacity);
     if (!slots || !out || tiles > max_tiles) return 0;
     for_each_lctx_group_tile(rows, capacity, [&](int tile, int first, int n) {
         LctxQueryGroups groups{};
-        compute_lctx_slot_runs(slots + first, n, [&](int start, int length) {
-            for (int i = 0; i < length; i += LctxQueryGroups::max_width)
-                groups.first[groups.count++] = static_cast<uint8_t>(start + i);
-        });
-        groups.first[groups.count] = static_cast<uint8_t>(n);
+        // Split only at slot boundaries, keeping each original group intact.
+        const int slice_lo = std::max(begin - first, 0), slice_hi = std::min(end - first, n);
+        if (slice_lo < slice_hi) {
+            compute_lctx_slot_runs(slots + first + slice_lo, slice_hi - slice_lo, [&](int start, int length) {
+                for (int i = 0; i < length; i += LctxQueryGroups::max_width)
+                    groups.first[groups.count++] = static_cast<uint8_t>(slice_lo + start + i);
+            });
+            groups.first[groups.count] = static_cast<uint8_t>(slice_hi);
+        }
         if (positions != nullptr && groups.count > 0) {
             uint64_t weights[LctxQueryGroups::max_rows]{};
             int min_splits[LctxQueryGroups::max_rows]{};
@@ -480,6 +485,102 @@ inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
         out[tile] = groups;
     });
     return tiles;
+}
+
+inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
+                                  LctxQueryGroups* out, int max_tiles,
+                                  const int32_t* positions) noexcept {
+    return pack_lctx_query_groups(slots, rows, capacity, out, max_tiles, 0, INT32_MAX, positions);
+}
+
+// Each rank searches a contiguous range of whole slot runs. Only the logical
+// key lists travel. The owner keeps its own layer 20 blocks for later layers.
+inline bool idx_split_enabled() noexcept {
+    const char* v = std::getenv("DS41_IDX_SPLIT");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+// Startup agreement transport flag bits for DS41_IDX_SPLIT (bits 52 and 53).
+// 0 when requested == false && ready == false so default-off digest is unchanged.
+inline constexpr uint64_t idx_split_startup_flags(bool requested, bool ready) noexcept {
+    return (requested ? (1ULL << 52) : 0ULL) | (ready ? (1ULL << 53) : 0ULL);
+}
+
+struct IdxSplit {
+    static constexpr int words = kIndexTopK + 4; // count and padding to 16 bytes
+    static constexpr int min_rows = 9, max_rows = 64;
+    static constexpr int min_ctx = 65536;
+    static constexpr uint8_t graph_bit = 8u;
+    // In split steps only the first max_rows positions can be live. The rest
+    // of the same slab carries masked positions and the replay-time cuts.
+    static constexpr int masked = max_rows, cuts = masked + max_rows;
+    static_assert(cuts + kWorldSize + 1 <= kDecodeGraphMaxM);
+    int total = 0, world = 0, rank = 0;
+    int32_t bounds[kWorldSize + 1]{};
+    bool active = false;
+    constexpr int cap() const noexcept { return (total + 1) / 2; }
+    constexpr size_t bytes() const noexcept { return size_t(cap()) * words * sizeof(int32_t); }
+    constexpr int work_rows() const noexcept { return active ? (total + world - 1) / world : 0; }
+
+    void stage(int32_t* positions) const noexcept {
+        for (int i = 0; i < total; ++i)
+            positions[masked + i] = i >= bounds[rank] && i < bounds[rank + 1] ? positions[i] : 0;
+        std::copy_n(bounds, world + 1, positions + cuts);
+    }
+};
+
+// One history read per run plus selection work per row. Integer costs keep
+// the decision independent of rank and of floating point compilation flags.
+inline constexpr int64_t idx_split_cost(int len, int rows) noexcept { return int64_t(len) * (4 + rows); }
+
+inline IdxSplit plan_idx_split(const int32_t* slots, const int32_t* positions, int M, int world, int rank) noexcept {
+    if (world < 2 || world > kWorldSize || rank < 0 || rank >= world || !slots || !positions ||
+        M < IdxSplit::min_rows || M > IdxSplit::max_rows) return {};
+    IdxSplit plan{};
+    plan.total = M;
+    plan.world = world;
+    plan.rank = rank;
+    int first[IdxSplit::max_rows + 1];
+    int64_t prefix[IdxSplit::max_rows + 1]{};
+    int n = 0, longest = 0;
+    compute_lctx_slot_runs(slots, M, [&](int start, int rows) {
+        int len = 0;
+        for (int i = start; i < start + rows; ++i) len = std::max(len, positions[i] + 1);
+        longest = std::max(longest, len);
+        first[n] = start;
+        prefix[n + 1] = prefix[n] + idx_split_cost(len, rows);
+        ++n;
+    });
+    first[n] = M;
+    if (n < 2 || longest < IdxSplit::min_ctx) return {};
+
+    // Minimize the slowest rank subject to a fixed packet size per graph.
+    constexpr int64_t inf = std::numeric_limits<int64_t>::max();
+    int64_t best[kWorldSize + 1][IdxSplit::max_rows + 1];
+    int cut[kWorldSize + 1][IdxSplit::max_rows + 1];
+    std::fill_n(best[0], n + 1, inf);
+    best[0][0] = 0;
+    for (int k = 1; k <= world; ++k) {
+        for (int i = 0; i <= n; ++i) {
+            best[k][i] = inf;
+            for (int j = 0; j <= i; ++j) {
+                if (first[i] - first[j] > plan.cap()) continue;
+                const auto v = std::max(best[k - 1][j], prefix[i] - prefix[j]);
+                if (v < best[k][i]) { best[k][i] = v; cut[k][i] = j; }
+            }
+        }
+    }
+    // Skip skewed batches. Save at least a quarter of the work and the
+    // estimated cost of one long row before paying for the exchange.
+    if (best[world][n] == inf ||
+        prefix[n] - best[world][n] < std::max((prefix[n] + 3) / 4, idx_split_cost(IdxSplit::min_ctx, 1))) return {};
+    plan.bounds[world] = M;
+    for (int k = world; k > 0; --k) {
+        n = cut[k][n];
+        plan.bounds[k - 1] = first[n];
+    }
+    plan.active = true;
+    return plan;
 }
 
 // Queries per CTA of the score kernel variant that fits a group.
@@ -563,7 +664,7 @@ struct DecodeGraphKey {
     uint8_t  keep_full_logits   = 0; // 1 => full BF16 LM head into d_logits_local_ (verify=block)
     uint8_t  skip_target_sample = 0; // 1 => skip redundant target argmax when keep_full_logits=1
     uint8_t  segment            = 0; // 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
-    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles, bit3=ratio2 >16384 keys
+    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles, bit3=split history, bit4=ratio2 >16384 keys
     uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
     uint8_t  short_idx_skip     = 0; // bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
     uint8_t  glp_active         = 0; // Per-step GLP active bit (0 = unsteered stock, 1 = steered GLP)
@@ -631,7 +732,7 @@ inline DecodeGraphKey make_decode_graph_segment_key(
     const uint8_t attn_split_bits = static_cast<uint8_t>(base_key.short_idx_skip & 0x30u);
     if (segment == kDecodeGraphSegmentA) {
         k.mixed_slots        = 0u; // No CSA2 indexers in segment A.
-        k.longctx_flags     &= static_cast<uint8_t>(~0x08u); // SegA (embed + L0) has no ratio-2 indexer
+        k.longctx_flags     &= static_cast<uint8_t>(~0x10u); // SegA (embed + L0) has no ratio-2 indexer
         k.engram_mask        = 0u;
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;

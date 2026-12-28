@@ -2046,6 +2046,18 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     use_longctx && d_csa2_groups_ != nullptr && !force_prefill_kernels && M_q == M;
                 const bool is_prefill_idx = !grouped_decode && (M_q >= 64 || force_prefill_kernels);
                 bool lctx_dispatched = false;
+                // Non-owned rows have trivial lengths until the exchange.
+                const bool idx_split_on = idx_split_.active && grouped_decode;
+                const int32_t* d_pos_idx = idx_split_on ? d_positions_ + IdxSplit::masked : d_pos_q;
+                const int idx_work_rows = idx_split_on ? idx_split_.work_rows() : 0;
+                auto join_index_gather = [&]() {
+                    // A gather can reuse the QKV slot read by the side stream on three ranks.
+                    if (tp3_mhc_balance_ && mhc_shard_req_.taken && !mhc_shard_req_.task->join_if_forked(stream_)) {
+                        if (err_out) *err_out = "DS41_TP3_RANK2_BALANCE: join before the indexer gathers failed";
+                        return false;
+                    }
+                    return true;
+                };
 
                 if (use_longctx) {
                     if (is_full_scan_layer) {
@@ -2143,12 +2155,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                 if (!check_cuda(cudaPeekAtLastError(), "launch_decode_indexer_mxf4_radix (tp4)", err_out)) {
                                     return false;
                                 }
-                                // Three ranks: waiting for the next ring operation lets the peers write into the slot of
-                                // the QKV gather again, and the mHC sums in it are read on the side stream.
-                                if (tp3_mhc_balance_ && mhc_shard_req_.taken && !mhc_shard_req_.task->join_if_forked(stream_)) {
-                                    if (err_out) *err_out = "DS41_TP3_RANK2_BALANCE: join before the indexer gathers failed";
-                                    return false;
-                                }
+                                if (!join_index_gather()) return false;
                                 if (!comm_.allgather_decode_bytes(d_tp4_idx_local_val_, d_tp4_idx_gather_val_, dec_ag_bytes, stream_) ||
                                     !comm_.allgather_decode_bytes(d_tp4_idx_local_idx_, d_tp4_idx_gather_idx_, dec_ag_bytes, stream_)) {
                                     if (err_out) *err_out = "TP4 allgather_decode_bytes failed in decode indexer";
@@ -2162,7 +2169,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                 auto launch_rows = [&](int m0, int cm, int qg_eff, const LctxQueryGroups* groups = nullptr) {
                                     ds41::longctx::launch_decode_indexer_mxf4_radix(
                                         d_iq_packed_ + m0, d_iw_ + static_cast<size_t>(m0) * kIndexHeads,
-                                        d_slot_q + m0, d_pos_q + m0,
+                                        d_slot_q + m0, d_pos_idx + m0,
                                         kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), ws,
                                         d_topk_q + static_cast<size_t>(m0) * kIndexTopK,
                                         d_topk_n_q + m0,
@@ -2172,7 +2179,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                         0, 1, nullptr, nullptr, stream_,
                                         /*allow_shared_slot=*/(qg_eff > 1),
                                         /*graph_safe=*/kv_cap_prechecked_,
-                                        /*qgrp_override=*/qg_eff, /*fork_aware=*/shared_idx, cert_prune, groups);
+                                        /*qgrp_override=*/qg_eff, /*fork_aware=*/shared_idx, cert_prune, groups,
+                                        groups ? idx_work_rows : 0);
                                 };
                                 if (grouped_decode) {
                                     for_each_lctx_group_tile(M_q, lctx_ws_max_m_, [&](int tile, int first, int count) {
@@ -2202,12 +2210,26 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     } else {
                         // Short rows in a mixed batch use the identity mapping.
                         ds41::longctx::launch_cand_indexer_mxf4(
-                            d_iq_packed_, d_iw_, d_slot_q, d_pos_q,
+                            d_iq_packed_, d_iw_, d_slot_q, d_pos_idx,
                             kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(),
                             d_cand_blk_q, d_cand_cnt_q,
                             nullptr, d_idx_split_idx_, nullptr, d_idx_split_idx_ + ds41::longctx::cand::plane_words,
-                            d_topk_q, d_topk_n_q, M_q, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_);
+                            d_topk_q, d_topk_n_q, M_q, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_,
+                            idx_work_rows);
                         lctx_dispatched = true;
+                    }
+                }
+
+                if (idx_split_on && lctx_dispatched) {
+                    // The selector has finished with both scratch planes on this stream.
+                    static_assert((kWorldSize + 1) * (IdxSplit::max_rows / 2) * IdxSplit::words <=
+                                  2 * ds41::longctx::cand::plane_words);
+                    if (!join_index_gather()) return false;
+                    if (!ds41::longctx::launch_idx_split_exchange(
+                            idx_split_, d_topk_q, d_topk_n_q, d_positions_, ratio,
+                            d_idx_split_idx_, stream_, comm_.allgather_decode_bytes)) {
+                        if (err_out) *err_out = "DS41_IDX_SPLIT exchange of the history search failed";
+                        return false;
                     }
                 }
 

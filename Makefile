@@ -719,6 +719,9 @@ $(BUILD)/test_dual_mb_w2_host: tests/test_dual_mb_w2_host.cpp include/ds41_prefi
 $(BUILD)/test_longctx_shared_idx_host: tests/test_longctx_shared_idx_host.cpp include/ds41_longctx_decode.hpp include/ds41_kv_layout.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
+$(BUILD)/test_idx_split_host: tests/test_idx_split_host.cpp include/ds41_decode_graph.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
 $(BUILD)/test_longctx_radix_host: tests/test_longctx_radix_host.cpp include/ds41_longctx_radix_cand.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1483,7 +1486,7 @@ test-host: $(BUILD)/test_prewarm_select_host $(BUILD)/test_engram_exact_host $(B
 test-host: $(BUILD)/test_decode_ar_wo_host $(BUILD)/test_prefill_17k_host $(BUILD)/test_longctx_radix_host $(BUILD)/test_dense_dspark_host $(BUILD)/test_c1_ttft_host $(BUILD)/test_b2_spec_cal_host
 test-host: $(BUILD)/test_c1_ttft_nonmoe_host $(BUILD)/test_prefill_xray_host
 test-host: $(BUILD)/test_c1_decode_host $(BUILD)/test_prefill_overlap_host
-test-host: $(BUILD)/test_dsbody_host $(BUILD)/test_packed_only_kv_host $(BUILD)/test_b2_adapter_host $(BUILD)/test_dual_mb_w2_host $(BUILD)/test_longctx_shared_idx_host
+test-host: $(BUILD)/test_dsbody_host $(BUILD)/test_packed_only_kv_host $(BUILD)/test_b2_adapter_host $(BUILD)/test_dual_mb_w2_host $(BUILD)/test_longctx_shared_idx_host $(BUILD)/test_idx_split_host
 test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_followup_pass_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_branches_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_cached_triple_trap_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
 TEST_JOBS ?= 1
 # Background-thread timer/scheduling tests from TP1_HOST_BINS / TP2_HOST_BINS
@@ -1656,6 +1659,7 @@ HOST_TESTS += ./$(BUILD)/test_packed_only_kv_host
 HOST_TESTS += ./$(BUILD)/test_b2_adapter_host
 HOST_TESTS += ./$(BUILD)/test_b2_spec_cal_host
 HOST_TESTS += ./$(BUILD)/test_dual_mb_w2_host
+HOST_TESTS += ./$(BUILD)/test_idx_split_host
 HOST_TESTS += ./$(BUILD)/test_longctx_shared_idx_host
 HOST_TESTS += ./$(BUILD)/test_longctx_radix_host
 HOST_TESTS += ./$(BUILD)/test_c1_decode_host
@@ -2618,7 +2622,7 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: test-longctx-gpu
-$(BUILD)/test_longctx_gpu: tests/test_longctx_gpu.cu include/ds41_csa2_longctx.cuh include/ds41_longctx_decode.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_cuda_primitives.cuh include/ds41_config.h | $(BUILD)
+$(BUILD)/test_longctx_gpu: tests/test_longctx_gpu.cu include/ds41_idx_split.cuh include/ds41_router_guard.cuh include/ds41_csa2_longctx.cuh include/ds41_longctx_decode.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_cuda_primitives.cuh include/ds41_config.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 test-longctx-gpu: $(BUILD)/test_longctx_gpu

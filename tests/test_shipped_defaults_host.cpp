@@ -249,6 +249,7 @@ std::vector<Row> table() {
         {"DS41_ENGRAM_SP_GRID", "1", kOn, [] { return b(ds41::runtime::env_engram_sp_grid()); }},
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
         {"DS41_CSA2_SHARED_BIGM", "1", kOn, [] { return b(ds41::runtime::csa2_shared_bigm_enabled()); }},
+        {"DS41_IDX_SPLIT", "0", kOptIn, [] { return b(ds41::runtime::idx_split_enabled()); }},
         {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
         {"DS41_KV_SEARCH_ASIDE", "3", kOn, [] { // at four nodes only
             const auto mode = [](int w) { return static_cast<int>(ds41::longctx::kv_search_mode(std::getenv("DS41_KV_SEARCH_ASIDE"), w)); };

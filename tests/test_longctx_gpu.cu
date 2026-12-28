@@ -1,5 +1,6 @@
 // GB10 / CUDA 13. Run with make test-longctx-gpu.
 #include "ds41_csa2_longctx.cuh"
+#include "ds41_idx_split.cuh"
 #include "ds41_csa2_prefill_prune.cuh"
 #include <cassert>
 #include <cmath>
@@ -293,6 +294,88 @@ struct Fixture {
                 CUDA(cudaGraphExecDestroy(exec));
             }
         }
+        // Replay each rank with different cuts. Supply peer packets from the
+        // unsplit result, replacing only this rank's packet with its GPU output.
+        constexpr int m = 24;
+        auto* scratch = buffer<int>(2 * cand::plane_words);
+        auto* peers = buffer<int>(kWorldSize * (m / 2) * IdxSplit::words);
+        auto search = [&](const int* at, int work) {
+            ds41::runtime::for_each_lctx_group_tile(m, cap, [&](int t, int first, int n) {
+                launch_decode_indexer_mxf4_radix(
+                    query + first, iw + first * kIndexHeads, ids + first, at + first,
+                    table, pages, wide, result + first * kIndexTopK, sizes + first,
+                    cand_ids + first * kCandidateTopKBlocks, cand_sizes + first,
+                    n, kMaxCtx, kCandidateSourceLayer, 3, 1, stride, 0, 1, nullptr, nullptr,
+                    stream, true, true, 0, false, false, groups + t, work);
+            });
+            launch_cand_indexer_mxf4(query, iw, ids, at, table, pages, cand_ids, cand_sizes,
+                nullptr, scratch, nullptr, scratch + cand::plane_words, result, sizes, m, 3, 1, stride, stream, work);
+        };
+        for (int w : {2, 3, 4}) for (int rank = 0; rank < w; ++rank) {
+            cudaGraphExec_t exec{};
+            for (int layout : {0, 1}) {
+                for (int i = 0; i < m; ++i) {
+                    ids[i] = i < (layout ? 12 : 6) ? 0 : i < (layout ? 17 : 12) ? 1 : 2;
+                    positions[i] = (ids[i] == 1 ? 300 : ids[i] == 0 ? 67000 : 85000) + i;
+                }
+                const auto plan = ds41::runtime::plan_idx_split(ids, positions, m, w, rank);
+                assert(plan.active);
+                ds41::runtime::pack_lctx_query_groups(ids, m, cap, groups, ds41::runtime::kLctxMaxTiles);
+                search(positions, 0);
+                CUDA(cudaStreamSynchronize(stream));
+                std::vector<int> ref(result, result + m * kIndexTopK), counts(sizes, sizes + m);
+                std::fill_n(peers, w * plan.cap() * IdxSplit::words, 0);
+                for (int r = 0; r < w; ++r) {
+                    for (int i = plan.bounds[r]; i < plan.bounds[r + 1]; ++i) {
+                        auto* row = peers + (r * plan.cap() + i - plan.bounds[r]) * IdxSplit::words;
+                        std::copy_n(result + i * kIndexTopK, sizes[i], row);
+                        row[kIndexTopK] = sizes[i];
+                    }
+                }
+                plan.stage(positions);
+                ds41::runtime::pack_lctx_query_groups(ids, m, cap, groups, ds41::runtime::kLctxMaxTiles,
+                                                      plan.bounds[rank], plan.bounds[rank + 1]);
+                if (!exec) exec = capture([&] {
+                    search(positions + IdxSplit::masked, plan.work_rows());
+                    auto gather = [&](const int* tx, int* rx, size_t bytes, cudaStream_t st) {
+                        CUDA(cudaMemcpyAsync(rx, peers, bytes * w, cudaMemcpyDeviceToDevice, st));
+                        CUDA(cudaMemcpyAsync(rx + rank * plan.cap() * IdxSplit::words, tx, bytes, cudaMemcpyDeviceToDevice, st));
+                        return true;
+                    };
+                    const bool ok = launch_idx_split_exchange(plan, result, sizes, positions, 1,
+                                                               scratch, stream, gather);
+                    assert(ok);
+                });
+                std::fill_n(result, m * kIndexTopK, -1);
+                std::fill_n(sizes, m, -1);
+                CUDA(cudaGraphLaunch(exec, stream));
+                CUDA(cudaStreamSynchronize(stream));
+                for (int i = 0; i < m; ++i) {
+                    assert(sizes[i] == counts[i]);
+                    const int off = i * kIndexTopK;
+                    assert(std::equal(ref.data() + off, ref.data() + off + counts[i], result + off));
+                }
+            }
+            CUDA(cudaGraphExecDestroy(exec));
+        }
+        // A rejected gather must not unpack. A damaged list must latch a ring fault.
+        const auto plan = ds41::runtime::plan_idx_split(ids, positions, m, 2, 0);
+        plan.stage(positions);
+        const bool ok = launch_idx_split_exchange(plan, result, sizes, positions, 1, scratch, stream,
+            [](const int*, int*, size_t, cudaStream_t) { return false; });
+        CUDA(cudaStreamSynchronize(stream));
+        assert(!ok);
+        auto* fault = buffer<uint32_t>(1);
+        CUDA(cudaMemcpyToSymbol(ds41::router_guard::g_ring_fault, &fault, sizeof(fault)));
+        peers[kIndexTopK] = kIndexTopK + 1;
+        peers[IdxSplit::words + kIndexTopK] = 1;
+        peers[IdxSplit::words] = positions[1] + 1;
+        idx_split_unpack_kernel<<<dim3(plan.cap(), 2), 256, 0, stream>>>(peers, positions, 1, result, sizes);
+        CUDA(cudaStreamSynchronize(stream));
+        assert(*fault == ds41::router_guard::kBadRowFault && !sizes[0] && !sizes[1]);
+        fault = nullptr;
+        CUDA(cudaMemcpyToSymbol(ds41::router_guard::g_ring_fault, &fault, sizeof(fault)));
+        std::puts("split history graph replay and candidate lists PASS");
         // Launch cost per step for four streams of six rows, and for 64 rows that share nothing.
         for (int m : {24, 64}) {
             for (int i = 0; i < m; ++i) {

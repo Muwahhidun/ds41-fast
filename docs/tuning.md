@@ -131,6 +131,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_ENGRAM_SP_GRID` | `1` | on | One Engram projection per rank and microbatch in sharded prefill |
 | `DS41_KV_PACKED_ONLY` | `1` | on | Packed KV without a BF16 copy |
 | `DS41_CSA2_SHARED_BIGM` | `1` | on | Shares CSA2 page reads within each slot for 9–192 decode rows. Rows that share pages are also pruned at L2, L8 and L14 (`DS41_LONGCTX_CERT_PRUNE`); a row without neighbours of its slot gets the plain scan. One captured decode graph per row count serves every split of the rows between streams. |
+| `DS41_IDX_SPLIT` | `0` | opt-in | Set `1` on all ranks to share the grouped decode history search over the GPU ring on two to four nodes. For 9–64 rows and a history of at least 65,536 tokens, each rank searches whole slot runs and exchanges key lists once per index layer. Skips cuts that save less than a quarter of estimated work on the busiest rank or less than one long row. |
 | `DS41_LONGCTX_CERT_PRUNE` | `1` | on | Certified index pruning at long context |
 | `DS41_KV_SEARCH_ASIDE` | `3` | on | Four nodes: search old tokens in fewer kernels for 1 to 8 decode rows. One to three nodes: default `0` |
 | `DS41_SPEC_VERIFY_MODE` | `gumbel` | value | Verification against the full-vocabulary sample |

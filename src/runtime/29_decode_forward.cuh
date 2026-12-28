@@ -909,6 +909,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         env_longctx_opt() && env_longctx_shared_idx() &&
         (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr) &&
         csa2_tiles > 0 && csa2_tiles <= kLctxMaxTiles;
+    // DS41_IDX_SPLIT: this step's cut of the history search between the ranks (inactive if not taken).
+    const IdxSplit idx_split = (idx_split_ready_ && csa2_grouped && want_prestage_decode)
+        ? plan_idx_split(slot_ids, positions, M, weights_->world_size(), weights_->rank()) : IdxSplit{};
     // DS41_TP2_COLD_SHIELD. Which kernels get the pointer depends on M and the configuration alone, so a captured graph
     // fits every step. A pass that must not be cut finds zero rows behind it.
     const bool may_cut_rows =
@@ -977,6 +980,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_temps_   = s_sample_temps;
                 rt->d_batch_win_prev_ = s_batch_win_prev;
                 rt->d_csa2_groups_    = nullptr;
+                rt->idx_split_        = {};
                 rt->d_cold_shield_    = nullptr;
                 rt->d_run_key_        = nullptr;
                 active = false;
@@ -984,6 +988,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped, may_cut_rows};
+    idx_split_ = idx_split;
 
     // Ensure decode never inherits a persisting L2 reservation from a prior prefill,
     // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never on decode,
@@ -1288,8 +1293,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         } else {
             h_slab->fork_meta.num_forks = 0;
         }
+        if (idx_split_.active) idx_split_.stage(h_slab->positions);
         if (csa2_grouped &&
-            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles, positions) != csa2_tiles) {
+            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles,
+                                   idx_split_.active ? idx_split_.bounds[idx_split_.rank] : 0,
+                                   idx_split_.active ? idx_split_.bounds[idx_split_.rank + 1] : M,
+                                   positions) != csa2_tiles) {
             if (err_out) *err_out = "CSA2 row groups do not match the indexer tiles";
             return false;
         }
@@ -1553,8 +1562,10 @@ bool Ds41Tp4Runtime::forward_tokens(
                                                 (env_longctx_cert_prune() ? 2u : 0u) : 0u;
             // Grouped tiles read the row layout from the slab: one graph per M for every split between slots.
             if (csa2_grouped) gkey_base.longctx_flags |= 4u;
-            // Ratio-2 kv_search::launch_back eligibility bit (0 while (max_pos_batch + 1) / 2 <= 16384, i.e. pos <= 32768).
-            if (lctx_on && !ds41::longctx::kv_search_back_fits(max_pos_batch, 2)) gkey_base.longctx_flags |= 8u;
+            // DS41_IDX_SPLIT: one AllGather per index layer; the cut itself comes from the slab (bit 3 = 0x08u).
+            if (idx_split_.active) gkey_base.longctx_flags |= IdxSplit::graph_bit;
+            // Ratio-2 kv_search::launch_back eligibility bit (bit 4 = 0x10u; 0 while (max_pos_batch + 1) / 2 <= 16384).
+            if (lctx_on && !ds41::longctx::kv_search_back_fits(max_pos_batch, 2)) gkey_base.longctx_flags |= 0x10u;
             const DecodeSlotLayout slot_layout =
                 decode_slot_layout(M, all_same_slot, lctx_on, csa2_grouped, gkey_base.short_idx_skip);
             gkey_base.all_same_slot      = slot_layout.one_slot;

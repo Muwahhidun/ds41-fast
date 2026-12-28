@@ -103,6 +103,8 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (env_prefill_cublaslt_enabled()) transport_flags |= 1ULL << 48;
     if (env_engram_sp_grid()) transport_flags |= 1ULL << 49; // block grid of the lockstep fetch_rows
     transport_flags |= static_cast<uint64_t>(kv_search_mode_) << 50; // bits 50 and 51
+    // DS41_IDX_SPLIT adds one AllGather per index layer: all ranks must agree on the request and the outcome.
+    transport_flags |= ds41::runtime::idx_split_startup_flags(cfg_.idx_split, idx_split_ready_);
     mix(0x50465732454E5637ULL); // "PFW2ENV7"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
@@ -1236,6 +1238,17 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
+    }
+
+    // DS41_IDX_SPLIT: the decode history search by whole requests per rank. Needs the grouped
+    // search (its row groups come from the slab) and a ring AllGather that graphs can capture.
+    idx_split_ready_ = cfg_.idx_split && tp_policy_.gpu_ring && cfg_.csa2_shared_bigm &&
+        env_longctx_opt() && env_longctx_shared_idx() && cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers &&
+        comm_.allgather_decode_bytes && comm_.allgather_decode_bytes_graph_capturable &&
+        lctx_ws_max_m_ > 0 && d_iq_packed_ && kv_pool_.d_idx_k_packed_pool() && d_dec_meta_slab_ && h_dec_meta_slab_;
+    if (cfg_.idx_split) {
+        std::fprintf(stderr, "[ds41_engine] rank=%d DS41_IDX_SPLIT=1 %s\n", weights_->rank(),
+                     idx_split_ready_ ? "on" : "requested, but a condition is missing: off");
     }
 
     // Cache SM count once (avoids per-layer driver query during CUDA Graph capture!)
@@ -4859,6 +4872,8 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_tp4_idx_local_val_); freep(d_tp4_idx_local_idx_);
     freep(d_tp4_idx_gather_val_); freep(d_tp4_idx_gather_idx_);
     tp4_idx_max_m_ = 0;
+    idx_split_ = {};
+    idx_split_ready_ = false;
     freep(d_cand_blocks_); freep(d_cand_count_);
     freep(d_router_raw_); freep(d_router_eids_); freep(d_tetris_eids_); freep(d_router_rw_);
     freep(d_vis_chunk_rows_); freep(d_vis_embed_idx_); freep(d_vis_row_mask_);
