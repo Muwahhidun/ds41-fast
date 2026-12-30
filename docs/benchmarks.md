@@ -336,6 +336,8 @@ Each group seeds four distinct synthetic prompts of roughly 54K tokens and issue
 
 Each phase includes `lanes` in order 0 to 3. Their suffixes have 0, 32, 200 and 375 repeated sentences. Lane 3 reaches beyond the 2,176-token checkpoint range and serves as a control. Compare its six edits separately from the other lanes. `zero_reuse` counts requests with no cached tokens. A warning means all 24 edits were cold. Even nonzero reuse alone does not establish a checkpoint hit.
 
+For each phase, `prefix_outcomes` sums the exact, checkpoint, resume and miss counters across its batches. It is `null` on engines without prefix statistics. Each batch must account for four requests. The counters cannot identify individual lanes or distinguish an L20 checkpoint from another checkpoint. Compare otherwise identical launches with L20 off and on.
+
 Compare first-text median and nearest-rank p95 for seeds, edits and revisits separately. Check the input and cached token counts and compare the output digest before interpreting a speedup. Repeat with matched warmup and alternate launch order. For four revisits the p95 is the maximum. The client rejects cached seeds, incorrect answers and unrelated token generation during a batch.
 
 ## How `sparkDash` measures
