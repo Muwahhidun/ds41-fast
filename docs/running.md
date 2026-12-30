@@ -502,6 +502,7 @@ DS41_ENV=(DS41_WAITLIST=64)
 - Until a request starts, the server sends nothing, not even the header of a stream. So a refusal is always a real error, never a broken stream. The client must allow that much silence.
 - A client that hangs up leaves the list within about a quarter of a second and never starts. Only if it had sent more on the same connection behind its request, the server cannot see that, as without a list.
 - Requests with `echo` or an enforced JSON schema never wait and get the 503 at once, because the list cannot count their memory.
+- Prompt logprob scoring can run while generation slots are empty. Check `ds41_scoring_active` and `ds41_scoring_queued` alongside `ds41_active_slots`, `ds41_queue_depth` and the optional waitlist before maintenance. A scrape cannot prevent new arrivals.
 - `/metrics` shows `ds41_waitlist_requests`, `ds41_waitlist_bytes` and `ds41_waitlist_total` with `started`, `full`, `expired` and `left`. The time to the first token includes the wait.
 
 What the list does not do:
