@@ -7,6 +7,7 @@
 // Promoted defaults (v0.11.0) with explicit =0 rollback overrides:
 //   DS41_C1_ADAPT_DEPTH=1     (enable two-stage C=1 adaptive K=5..8 controller; default 1)
 //   DS41_C1_ADAPT_MAX_K=8     (max width in [5..8]; default 8; K=8 is linear-only)
+//   DS41_LONGCTX_M9_CAP=1     (default 1: cap C=1 neural K<=7 / M<=8 at kv_pos >= 16384; 0 disables)
 //   DS41_C1_K8_UNLOCK_TP3=1   (two/three ranks: drops the untested K=8 option margin & uses the lower M=9 estimate, see ds41_tp3_cost_scale.hpp)
 //   DS41_W4_K8_UNLOCK=0       (opt-in, four ranks: drops the untested K=8 option margin + 36.10 ms initial M=9 estimate pending live 4-node timing; pair with DS41_MHC_SHARDED_M9=1; default 0)
 //   DS41_C1_PLD=1             (enable allocation-free indexed PLD with neural bypass; default 1)
@@ -60,14 +61,17 @@ enum class PldDecisionKind : uint8_t {
 };
 
 struct C1AdaptConfig {
-    static constexpr int kMinAdaptK       = 5;
-    static constexpr int kDefaultMaxK     = 8;
-    static constexpr int kHardMaxK        = 8;
-    static constexpr int kDefaultMinMatch = 6;
-    static constexpr int kDefaultMinToks  = 3;
+    static constexpr int     kMinAdaptK          = 5;
+    static constexpr int     kDefaultMaxK        = 8;
+    static constexpr int     kHardMaxK           = 8;
+    static constexpr int     kLongctxM9CapMaxK   = 7;     // M <= 8 stays in 1 CSA2 query group & kv_search::front_ok
+    static constexpr int32_t kLongctxM9CapMinPos = 16384; // kv_len > 16384 longctx radix indexer boundary
+    static constexpr int     kDefaultMinMatch    = 6;
+    static constexpr int     kDefaultMinToks     = 3;
 
     bool adapt_depth    = true;  // DS41_C1_ADAPT_DEPTH (default 1 since v0.11.0)
     int  adapt_max_k    = kDefaultMaxK; // DS41_C1_ADAPT_MAX_K (default 8 since v0.11.1, [5..8], M=9 gated)
+    bool longctx_m9_cap = true;  // DS41_LONGCTX_M9_CAP (default 1: cap C=1 neural K<=7 at kv_pos >= 16384; 0 disables)
     bool pld_enabled    = true;  // DS41_C1_PLD (default 1 since v0.11.0)
     bool pld_stochastic = true;  // DS41_C1_PLD_STOCHASTIC (default 1 since v0.11.0)
     int  pld_min_match  = kDefaultMinMatch; // DS41_C1_PLD_MIN_MATCH (default 6, [4..64])
@@ -110,10 +114,23 @@ struct C1AdaptConfig {
         pld_max_k      = pld_max_k <= 0 ? 0 : std::clamp(pld_max_k, kMinAdaptK, kHardMaxK);
     }
 
+    // Effective C=1 neural draft cap at `kv_pos`. At long context (`kv_pos >= 16384`),
+    // M = 9 (K = 8) splits csa2_shared_decode into two full-context scans ([8, 1] with the
+    // trailing 1-row group unpruned) and drops out of fused kv_search::front_ok (M <= 8).
+    // Capping K <= 7 (M <= 8) avoids that cliff while leaving short-context K = 8 untouched.
+    int effective_max_k(int32_t kv_pos) const noexcept {
+        const int base = std::clamp(adapt_max_k, kMinAdaptK, kHardMaxK);
+        if (longctx_m9_cap && kv_pos >= kLongctxM9CapMinPos) {
+            return std::min(base, kLongctxM9CapMaxK);
+        }
+        return base;
+    }
+
     static C1AdaptConfig from_env(int world_size = 4) noexcept {
         C1AdaptConfig cfg{};
         cfg.adapt_depth    = parse_default_on("DS41_C1_ADAPT_DEPTH");
         cfg.adapt_max_k    = parse_int_clamped("DS41_C1_ADAPT_MAX_K", kDefaultMaxK, kMinAdaptK, kHardMaxK);
+        cfg.longctx_m9_cap = parse_default_on("DS41_LONGCTX_M9_CAP");
         cfg.pld_enabled    = parse_default_on("DS41_C1_PLD");
         cfg.pld_stochastic = parse_default_on("DS41_C1_PLD_STOCHASTIC");
         cfg.pld_min_match  = parse_int_clamped("DS41_C1_PLD_MIN_MATCH", kDefaultMinMatch,
@@ -144,7 +161,8 @@ struct C1AdaptConfig {
         mix(0x4331414450543031ULL); // "C1ADPT01"
         mix((c.adapt_depth ? 1ULL : 0ULL) |
             (c.pld_enabled ? 2ULL : 0ULL) |
-            (c.pld_stochastic ? 4ULL : 0ULL));
+            (c.pld_stochastic ? 4ULL : 0ULL) |
+            (c.longctx_m9_cap ? 0ULL : 8ULL));
         mix(static_cast<uint64_t>(c.adapt_max_k));
         mix(static_cast<uint64_t>(c.pld_min_match));
         mix(static_cast<uint64_t>(c.pld_min_tokens));
@@ -429,11 +447,11 @@ struct C1AdaptiveDepthState {
         double kv_delta_ms = 0.0,
         double draft_delta_ms = TreeCostV2Config::kDefaultK8DraftMs,
         bool m9_sharded = false,
-        const double* plant_t_ms = nullptr
+        const double* plant_t_ms = nullptr,
+        int32_t kv_pos = 0
     ) const noexcept {
-        const int max_allowed = std::min(hard_cap, std::clamp(cfg.adapt_max_k,
-                                                              C1AdaptConfig::kMinAdaptK,
-                                                              C1AdaptConfig::kHardMaxK));
+        const int eff_max_k = cfg.effective_max_k(kv_pos);
+        const int max_allowed = std::min(hard_cap, eff_max_k);
         if (max_allowed <= 0) return 0;
         if (step_base_k < C1AdaptConfig::kMinAdaptK) {
             return std::min(step_base_k, max_allowed);
@@ -443,7 +461,7 @@ struct C1AdaptiveDepthState {
         }
         int k = std::max(step_base_k, current_k);
         if (k >= 8) {
-            if (cfg.adapt_max_k < 8 ||
+            if (eff_max_k < 8 ||
                 !m9_passes_profitability_gate(cost_v2, kv_delta_ms, draft_delta_ms, m9_sharded, plant_t_ms)) {
                 k = 7;
             }
@@ -545,7 +563,8 @@ struct C1AdaptiveDepthState {
         int emitted,
         double modeled_ms,
         int step_base_k,
-        const C1AdaptConfig& cfg
+        const C1AdaptConfig& cfg,
+        int32_t kv_pos = 0
     ) noexcept {
         const int bk = std::clamp(step_base_k, 1, C1AdaptConfig::kHardMaxK);
         if (proposed > 0) {
@@ -601,7 +620,7 @@ struct C1AdaptiveDepthState {
             return;
         }
 
-        const int max_k = std::clamp(cfg.adapt_max_k, C1AdaptConfig::kMinAdaptK, C1AdaptConfig::kHardMaxK);
+        const int max_k = cfg.effective_max_k(kv_pos);
         if (bk < C1AdaptConfig::kMinAdaptK) {
             current_k = bk;
             return;

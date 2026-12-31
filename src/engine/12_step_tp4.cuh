@@ -4094,10 +4094,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         int max_spec_k_cap = base_spec_k_cap;
         if (c1_adapt_depth_step && elig_ids.size() == 1u) {
             const auto& req = engine->reqs.at(elig_ids[0]);
+            const int eff_adapt_max_k = engine->c1_adapt_cfg.effective_max_k(req.next_pos);
             const int max_k_pos0 = std::max<int>(0, (max_model_len - 1) - req.next_pos);
             const int max_k_gen0 = std::max<int>(0, req.params.max_tokens - req.generated - 1);
             const int hard_cap0 = std::min<int>({
-                engine->c1_adapt_cfg.adapt_max_k,
+                eff_adapt_max_k,
                 ds41::runtime::kMaxSpecK,
                 max_k_pos0,
                 max_k_gen0,
@@ -4110,7 +4111,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int adapt_k = req.c1_adapt_state.select_neural_width(
                 engine->c1_adapt_cfg, step_tree_cost_v2,
                 base_spec_k_cap, hard_cap0, c1_kv_delta_ms,
-                req.spec_state.static_cost.draft_per_k_ms, m9_sharded_c1, pt_stage_a);
+                req.spec_state.static_cost.draft_per_k_ms, m9_sharded_c1, pt_stage_a,
+                req.next_pos);
             slot_k_caps[0] = trace_root > 0 ? std::min(trace_root, hard_cap0) : adapt_k;
             max_spec_k_cap = std::max(max_spec_k_cap, slot_k_caps[0]);
         } else if (draft_dyn_active) {
@@ -5480,7 +5482,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         elig_ids.size() == 1u && r.params.temperature <= 0.0f && trace_root == 0 &&
                         sds.k_slot >= ds41::kDsparkBlockSize &&
                         r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {
-                        max_k_neural = std::max(max_k_neural, std::min({engine->c1_adapt_cfg.adapt_max_k,
+                        max_k_neural = std::max(max_k_neural, std::min({
+                            engine->c1_adapt_cfg.effective_max_k(r.next_pos),
                             ds41::runtime::kMaxSpecK, max_k_pos, max_k_gen, verify_limit - 1}));
                     }
                 } else {
@@ -6798,7 +6801,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 c1_dink_plan.fork_depth   = (planned_num_forks > 0) ? planned_forks[0].depth : -1;
                 c1_dink_plan.fork_alt_tok = (planned_num_forks > 0) ? planned_forks[0].alt_tok : -1;
                 // Stage B (T>0): Independently evaluate linear K=8 (M=9, F=0) against the M<=8 routing tree.
-                if (c1_adapt_depth_step && engine->c1_adapt_cfg.adapt_max_k >= 8 &&
+                if (c1_adapt_depth_step &&
+                    engine->c1_adapt_cfg.effective_max_k(dec_slots[0].base_pos) >= 8 &&
                     k_neural_c1 >= 8 && b2_k_limit_pre_tree >= 8 && k_dual_conf_limit >= 8 &&
                     engine->max_prefill_chunk >= 9) {
                     const double* pt8 = (step_tree_cost_v2.enabled && step_tree_cost_v2.plant_id && !binv_exact)
@@ -6925,11 +6929,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 }
                             }
                             const bool m9_sharded_o = engine->tp4_runtime.mhc_shard_m9_active();
+                            const int eff_adapt_max_k_o = engine->c1_adapt_cfg.effective_max_k(dec_slots[0].base_pos);
                             // Same call as the fallback below: a confident long chain keeps the shipped plan.
                             const int shipped_k = c1_adapt_depth_step
                                 ? ds41::c1::select_verify_k_linear(
                                       k_orig, draft_confs.data() + base_off, cost, c1_kv_delta_ms, pt,
-                                      r0_o.c1_adapt_state.m9_tested, engine->c1_adapt_cfg.adapt_max_k,
+                                      r0_o.c1_adapt_state.m9_tested, eff_adapt_max_k_o,
                                       m9_sharded_o)
                                 : ds41::routing::plan_greedy_adapt_k_v2(
                                       k_orig, draft_confs.data() + base_off, cost, kv_ms, pt);
@@ -6980,7 +6985,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                         // K=8 (M=9) stays a separate linear candidate, as for T > 0.
                         double k8_emit = 0.0, k8_ms = 0.0;
-                        if (opt_tree.valid && c1_adapt_depth_step && engine->c1_adapt_cfg.adapt_max_k >= 8 &&
+                        if (opt_tree.valid && c1_adapt_depth_step &&
+                            engine->c1_adapt_cfg.effective_max_k(dec_slots[0].base_pos) >= 8 &&
                             k_orig >= 8 && verify_limit >= 9 && engine->max_prefill_chunk >= 9 &&
                             ds41::c1::should_choose_linear_k8(
                                 opt_tree.q, k_orig, opt_tree.expected_emit, opt_tree.expected_ms, cost, kv_ms, pt,
@@ -7040,7 +7046,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         k_star = ds41::c1::select_verify_k_linear(
                             k_orig, draft_confs.data() + base_off, step_tree_cost_v2,
                             c1_kv_delta_ms, pt, r0_g.c1_adapt_state.m9_tested,
-                            engine->c1_adapt_cfg.adapt_max_k,
+                            engine->c1_adapt_cfg.effective_max_k(dec_slots[0].base_pos),
                             engine->tp4_runtime.mhc_shard_m9_active());
                         if (k_star == 8) dec_slots[0].c1_k8_linear_selected = true;
                         if (step_tree_cost_v2.enabled) {
@@ -7084,11 +7090,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (max_k_neural > k_orig && k_star == k_orig && planned_num_forks == 0) {
                         double reach = 1.0; // 0 when the tree planner did not run
                         for (int j = 0; j < k_orig; ++j) reach *= opt_tree.q[j];
+                        const int ext_cap = c1_adapt_depth_step
+                            ? std::min(max_k_neural, engine->c1_adapt_cfg.effective_max_k(dec_slots[0].base_pos))
+                            : max_k_neural;
                         const int ext_room = std::min(verify_limit, engine->max_prefill_chunk) - 1 - k_orig;
-                        long_draft = ds41::c1::extend_full_draft(
-                            k_orig, max_k_neural, ext_room, draft_confs.data() + base_off, reach,
-                            engine->reqs.at(dec_slots[0].req_id).spec_state.tree_v2_state.current_hurdle_tps(step_tree_cost_v2),
-                            step_tree_cost_v2, (step_tree_cost_v2.plant_id && !binv_exact) ? engine->c1_tree_plant_id.t_ms : nullptr);
+                        if (ext_cap > k_orig) {
+                            long_draft = ds41::c1::extend_full_draft(
+                                k_orig, ext_cap, ext_room, draft_confs.data() + base_off, reach,
+                                engine->reqs.at(dec_slots[0].req_id).spec_state.tree_v2_state.current_hurdle_tps(step_tree_cost_v2),
+                                step_tree_cost_v2, (step_tree_cost_v2.plant_id && !binv_exact) ? engine->c1_tree_plant_id.t_ms : nullptr);
+                        }
                     }
                     if (k_star < k_orig) {
                         b2_k_limit = std::min(b2_k_limit, k_star);
@@ -10001,7 +10012,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         const double mod_ms = ds41::c1::C1AdaptiveDepthState::modeled_primary_ms(
                             step_tree_cost_v2, std::min(c1_edit_copy_step ? sds.k_slot : n_prop, sds.rows() - 1), c1_kv_delta_ms);
                         r.c1_adapt_state.observe_neural_step(
-                            n_prop, n_acc, emitted, mod_ms, base_spec_k_cap, engine->c1_adapt_cfg);
+                            n_prop, n_acc, emitted, mod_ms, base_spec_k_cap, engine->c1_adapt_cfg, sds.base_pos);
                     }
                 }
                 if (sds.rows() > 1) {
@@ -10041,7 +10052,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         const double mod_ms0 = ds41::c1::C1AdaptiveDepthState::modeled_primary_ms(
                             step_tree_cost_v2, 0, c1_kv_delta_ms);
                         r.c1_adapt_state.observe_neural_step(
-                            0, 0, emitted, mod_ms0, base_spec_k_cap, engine->c1_adapt_cfg);
+                            0, 0, emitted, mod_ms0, base_spec_k_cap, engine->c1_adapt_cfg, sds.base_pos);
                     }
                     if (req_done && engine->end_early_enabled && !is_fork_slot0 &&
                         (!engine->prefix_park_enabled || r.cancelled || !k0_needs_commit)) {
