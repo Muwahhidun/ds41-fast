@@ -141,7 +141,7 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 
 ## Results
 
-**Newest numbers:** [v0.21.0 against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
+**Newest numbers:** [v0.22.0 against v0.21.0](benchmarks.md#against-v0210). The tables below are older.
 
 Measured on 2026-12-27 with one 200G cable and v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.6&nbsp;GiB of memory were free on each Spark, and RAM held 273 of the 384 experts per layer on average.
 
@@ -193,7 +193,7 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Speed depends on the text.** A new topic needs other experts, so answers get slower for a while. Many requests on different topics compete for the same places in RAM. The slower drive of the two sets the pace.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory on either Spark the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
 - **A drive or a cable that fails** ends the running requests, and the cluster needs a [new start](running.md#after-an-error-that-stops-the-engine).
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks). `DS41_L20_CKPT=1` can be switched on, but it has not been tested on two Sparks.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks).
 
 More: [known limits](one-and-two-sparks-details.md#known-limits).
 

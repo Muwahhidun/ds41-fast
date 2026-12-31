@@ -11,8 +11,29 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The engine never runs more requests at once, however many slots it has (`ds41::kMaxActiveRequests`).
-const MAX_RUNNING: u32 = 64;
+/// Upper ceiling on concurrently running requests (`ds41::kMaxSlots`).
+const MAX_RUNNING: u32 = 128;
+
+/// Mirrors C++ `ds41::ctrl::resolve_max_active_requests`:
+/// when `DS41_MAX_ACTIVE_REQUESTS` is unset, `0`, non-positive, or malformed, defaults to
+/// `max_slots.min(MAX_RUNNING)` on all world sizes (1..=4). An explicit positive value caps
+/// active concurrency up to `max_slots.min(MAX_RUNNING)`.
+/// Trims leading C-locale ASCII whitespace to match C++ `std::strtol` (trailing garbage/space rejected).
+pub fn resolve_max_running_for_world(max_slots: u32, _world_size: u32, env_override: Option<&str>) -> u32 {
+    let slots = max_slots.min(MAX_RUNNING);
+    let Some(raw) = env_override else { return slots; };
+    let trimmed = raw.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let Ok(val) = trimmed.parse::<i64>() else { return slots; };
+    if val <= 0 {
+        return slots;
+    }
+    slots.min((val as u64).min(MAX_RUNNING as u64) as u32)
+}
+
+#[cfg(test)]
+pub fn resolve_max_running(max_slots: u32, env_override: Option<&str>) -> u32 {
+    resolve_max_running_for_world(max_slots, 4, env_override)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
@@ -26,8 +47,44 @@ pub struct Limits {
 }
 
 impl Limits {
+    #[allow(dead_code)]
     pub fn from_env(info: &ffi::Ds41EngineInfo) -> Self {
-        Self::new(info, env_u32("DS41_WAITLIST", 0), env_u32("DS41_WAITLIST_MIB", 128), env_u32("DS41_WAITLIST_SECS", 45))
+        Self::from_env_for_world(info, 4)
+    }
+
+    pub fn from_env_for_world(info: &ffi::Ds41EngineInfo, world_size: u32) -> Self {
+        Self::from_env_with_world(
+            info,
+            world_size,
+            env_u32("DS41_WAITLIST", 0),
+            env_u32("DS41_WAITLIST_MIB", 128),
+            env_u32("DS41_WAITLIST_SECS", 45),
+            std::env::var("DS41_MAX_ACTIVE_REQUESTS").ok().as_deref(),
+        )
+    }
+
+    #[cfg(test)]
+    fn from_env_with(
+        info: &ffi::Ds41EngineInfo,
+        requests: u32,
+        mib: u32,
+        secs: u32,
+        max_active_env: Option<&str>,
+    ) -> Self {
+        Self::from_env_with_world(info, 4, requests, mib, secs, max_active_env)
+    }
+
+    fn from_env_with_world(
+        info: &ffi::Ds41EngineInfo,
+        world_size: u32,
+        requests: u32,
+        mib: u32,
+        secs: u32,
+        max_active_env: Option<&str>,
+    ) -> Self {
+        let mut lim = Self::new(info, requests, mib, secs);
+        lim.running = resolve_max_running_for_world(info.max_slots, world_size, max_active_env);
+        lim
     }
 
     pub fn new(info: &ffi::Ds41EngineInfo, requests: u32, mib: u32, secs: u32) -> Self {
@@ -440,7 +497,63 @@ mod tests {
         let info = |max_slots| ffi::Ds41EngineInfo { max_slots, ..unsafe { std::mem::zeroed() } };
         assert_eq!(Limits::new(&info(16), 5000, 1, 1).requests, 128);
         assert_eq!(Limits::new(&info(64), 100, 1, 1).requests, 100);
-        assert_eq!((Limits::new(&info(16), 1, 1, 1).running, Limits::new(&info(128), 1, 1, 1).running), (16, 64));
+        assert_eq!((Limits::new(&info(16), 1, 1, 1).running, Limits::new(&info(128), 1, 1, 1).running), (16, 128));
+    }
+
+    #[test]
+    fn max_running_couples_to_max_slots_and_respects_override() {
+        assert_eq!(resolve_max_running(32, None), 32);
+        assert_eq!(resolve_max_running(64, None), 64);
+        assert_eq!(resolve_max_running(128, None), 128);
+        assert_eq!(resolve_max_running(256, None), 128);
+        assert_eq!(resolve_max_running(128, Some("")), 128);
+        assert_eq!(resolve_max_running(128, Some("0")), 128);
+        assert_eq!(resolve_max_running(128, Some("-1")), 128);
+        assert_eq!(resolve_max_running(128, Some("abc")), 128);
+        assert_eq!(resolve_max_running(128, Some("64")), 64);
+        assert_eq!(resolve_max_running(128, Some("96")), 96);
+        assert_eq!(resolve_max_running(128, Some("128")), 128);
+        assert_eq!(resolve_max_running(128, Some("256")), 128);
+        assert_eq!(resolve_max_running(64, Some("128")), 64);
+        assert_eq!(resolve_max_running(64, Some("32")), 32);
+        assert_eq!(resolve_max_running(128, Some("1")), 1);
+        // C++ std::strtol parity: leading ASCII whitespace accepted, trailing whitespace rejected, '+' accepted.
+        assert_eq!(resolve_max_running(128, Some(" 64")), 64);
+        assert_eq!(resolve_max_running(128, Some("\t64")), 64);
+        assert_eq!(resolve_max_running(128, Some("+64")), 64);
+        assert_eq!(resolve_max_running(128, Some("64 ")), 128);
+        assert_eq!(resolve_max_running(128, Some("65abc")), 128);
+        // Limits::from_env_with wiring matches resolve_max_running.
+        let info128 = ffi::Ds41EngineInfo { max_slots: 128, ..unsafe { std::mem::zeroed() } };
+        assert_eq!(Limits::from_env_with(&info128, 32, 128, 45, None).running, 128);
+        assert_eq!(Limits::from_env_with(&info128, 32, 128, 45, Some("64")).running, 64);
+        assert_eq!(Limits::from_env_with(&info128, 32, 128, 45, Some(" 96")).running, 96);
+
+        // Single-rank (world_size == 1) couples directly to max_slots and defaults DS41_WAITLIST=0,
+        // matching W in {2, 3, 4}, while explicit DS41_MAX_ACTIVE_REQUESTS and DS41_WAITLIST still apply.
+        assert_eq!(resolve_max_running_for_world(16, 1, None), 16);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("")), 16);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("0")), 16);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("-2")), 16);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("abc")), 16);
+        assert_eq!(resolve_max_running_for_world(2, 1, None), 2);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("4")), 4);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("8")), 8);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("16")), 16);
+        assert_eq!(resolve_max_running_for_world(16, 1, Some("32")), 16);
+        assert_eq!(resolve_max_running_for_world(16, 2, None), 16);
+        assert_eq!(resolve_max_running_for_world(64, 3, None), 64);
+        assert_eq!(resolve_max_running_for_world(128, 4, None), 128);
+
+        let info16 = ffi::Ds41EngineInfo { max_slots: 16, ..unsafe { std::mem::zeroed() } };
+        let tp1_default = Limits::from_env_with_world(&info16, 1, 0, 128, 45, None);
+        assert_eq!(tp1_default.running, 16);
+        assert_eq!(tp1_default.requests, 0);
+        assert_eq!(tp1_default.wait, Duration::from_secs(45));
+        let tp1_override = Limits::from_env_with_world(&info16, 1, 64, 128, 300, Some("4"));
+        assert_eq!(tp1_override.running, 4);
+        assert_eq!(tp1_override.requests, 64);
+        assert_eq!(tp1_override.wait, Duration::from_secs(300));
     }
 
     #[test]

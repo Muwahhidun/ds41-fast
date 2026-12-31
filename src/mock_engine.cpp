@@ -1,5 +1,6 @@
 #include "ds41_fast.h"
 #include "ds41_config.h"
+#include "ds41_ctrl_fastpath.hpp"
 #include "ds41_dual_glp.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
@@ -514,8 +515,9 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     }
     std::lock_guard<std::mutex> lk(engine->mu);
     if (engine->lost_submit != 0u && params->request_id == engine->lost_submit) return DS41_ERR_INTERNAL;
-    const uint32_t max_active = std::min<uint32_t>(
-        engine->cfg.max_slots, static_cast<uint32_t>(ds41::kMaxActiveRequests));
+    const uint32_t max_active = ds41::ctrl::resolve_max_active_requests(
+        engine->cfg.max_slots, ds41::ctrl::env_max_active_requests_override(),
+        static_cast<int>(engine->cfg.world_size));
     if (engine->reqs.size() >= max_active) return DS41_ERR_ADMISSION;
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 

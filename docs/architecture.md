@@ -74,7 +74,7 @@ Optimizations enter the GPU critical path only when `sim/ds41sim` (calibrated wi
 | Feature / Candidate | Verdict | Summary |
 | :--- | :--- | :--- |
 | **Hybrid 1b/2b UE8M0 Expert Scale Codes** | **KEEP** | `100%` of audited rows have `span <= 3`; cuts scale footprint to ~15–17.5% at `0 ULP`. |
-| **Grace-CPU O(1) Skeleton SAM + Gated Prose Fork** | **REMOVED** on one, two and four Sparks | The simulator said keep. On real answers about 1 in 6 of its drafts was right, less than their rows cost. Three Sparks keep the index: not measured there. |
+| **Grace-CPU O(1) Skeleton SAM + Gated Prose Fork** | **REMOVED** | The simulator said keep. On real answers about 1 in 6 of its drafts was right, less than their rows cost. Disabled across all 1–4 Sparks. |
 | **Certified CSA2 Sub-Page Pruning (Higham)** | **KEEP** | Exact `0/512` diffs with long-context indexer pruning on layers 2, 8 and 14 (`DS41_LONGCTX_CERT_PRUNE=1`). |
 | **Confidence-Scored Row Alloc & Interleaved Short Prefill** | **KEEP** | Raises concurrent aggregate decode and cuts short-prompt TTFT under load. |
 | **Draft-Time `io_uring` Engram Prefetch + APST Keepalive** | **KEEP** | Hides Layer-1 NVMe stall behind DSpark drafting and prevents NVMe idle-power spikes. |

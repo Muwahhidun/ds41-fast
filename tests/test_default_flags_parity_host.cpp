@@ -123,6 +123,7 @@ int main() {
         "DS41_RING4_WORMHOLE_PAIRED_RS",
         "DS41_BUDGET_FINISH_WEIGHT",
         "DS41_C1_K8_UNLOCK_TP3",
+        "DS41_W4_K8_UNLOCK",
         "DS41_TP3_ROUTER_RANK2",
         "DS41_TP3_CYCLIC3_CED",
         "DS41_TP3_QTAIL_HEADS",
@@ -138,6 +139,7 @@ int main() {
         "DS41_MHC_SIDE_STREAM",
         "DS41_GRAPH_NODE_PRIO",
         "DS41_MHC_SHARDED",
+        "DS41_MHC_SHARDED_M9",
         "DS41_L2PF_WINDOWS",
         "DS41_L2PF_W1_WQB_TAIL",
         "DS41_L2PF_W1_TAIL_MIN_M",
@@ -208,7 +210,10 @@ int main() {
     assert(ds41::c1::TreeCostV2Config::from_env().enabled == true);
     assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() != 0ULL);
     assert(ds41::c1::TreeCostV2Config::from_env().plant_id == false);
-    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 1);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 2);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true, ds41::gumbel_top8::kC1TreeMaxForksCap, 3) == 2);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true, ds41::gumbel_top8::kC1TreeMaxForksCap, 2) == 1);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true, ds41::gumbel_top8::kC1TreeMaxForksCap, 1) == 1);
     assert(ds41::routing::env_hurdle({}).emit_q24 ==
            ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);
     assert(ds41::ytree_p28a::YTreeForkContConfig::from_env().enabled == true);
@@ -255,7 +260,7 @@ int main() {
     assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 3) == true);
     assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 2) == false);
     assert(ds41::prefill_run::enabled_from_env() == true);
-    assert(ds41::ring4_opt::from_env(true).wormhole_paired_rs == false);
+    assert(ds41::ring4_opt::from_env(true).wormhole_paired_rs_min_bytes == ds41::ring4_opt::kDefaultWormholePairedRsMinBytes);
     assert(ds41::p20bd::router_ldg256_enabled() == true);
     assert(ds41::decode_fused::router_sort4_enabled() == true);
     assert(ds41::decode_fused::parse_router_sort4("") == true);
@@ -270,7 +275,8 @@ int main() {
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes() == 2ull * 1024 * 1024);
     assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
     assert(ds41::p20bd::env_attn_l2pf_pace_ns() == 128u);
-    assert(ds41::p20bd::env_attn_l2pf_max_m() == 12);
+    assert(ds41::p20bd::env_attn_l2pf_max_m() == 16);
+    assert(ds41::p20bd::env_attn_l2pf_max_m(/*max_m16=*/false) == 12);
     assert(ds41::p20bd::env_attn_l2pf_cap_bytes(/*long_core=*/true) == 12ull * 1024 * 1024);
     assert(ds41::p20bd::env_attn_l2pf_ctas(/*long_core=*/true) == 4);
     assert(ds41::p20bd::env_attn_l2pf_late_join() == true);
@@ -349,9 +355,13 @@ int main() {
     assert(ds41::profiled_budget::Config::from_env(0u, {}, 3).finish_weight == 1.5f);
     assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(4) == -1);
     assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(3) == 0);
-    assert(!ds41::c1::TreeCostV2Config::from_env({}, 4).k8_unlocked);
-    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).k8_unlocked);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0x8e1b992492841cc7ULL);
     assert(ds41::c1::TreeCostV2Config::from_env({}, 3).k8_unlocked);
+    assert(ds41::mhc_sharded::env_mhc_sharded_m9(4) && ds41::mhc_sharded::env_mhc_sharded_m9(2));
+    assert(!ds41::mhc_sharded::env_mhc_sharded_m9(3) && !ds41::mhc_sharded::env_mhc_sharded_m9(1));
+    assert(ds41::tp3_cost::w4_k8_unlock_from_env(4));
+    assert(!ds41::tp3_cost::w4_k8_unlock_from_env(3) && !ds41::tp3_cost::w4_k8_unlock_from_env(2) && !ds41::tp3_cost::w4_k8_unlock_from_env(1));
     // v0.13.0: joint C=1 depth and sibling plan, and draft depth from recent acceptance at C=2..16 with
     // protected slots in blocks above five, and the 4-bit LM head. The striped C=1 AllReduce stays opt-in.
     assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
@@ -435,10 +445,10 @@ int main() {
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 9u);
     setenv("DS41_L2PF_WINDOWS", "on", 1);
     assert(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS")) == 0u);
-    // DS41_L2PF_W1_WQB_TAIL: for 4..8 rows, and needs mask bits 1 and 8.
-    for (int M = 1; M <= 16; ++M) {
+    // DS41_L2PF_W1_WQB_TAIL: for 4..16 rows, and needs mask bits 1 and 8.
+    for (int M = 1; M <= 20; ++M) {
         assert(!ds41::l2pf_windows::w1_tail_on(false, 31u, M));
-        assert(ds41::l2pf_windows::w1_tail_on(true, 31u, M) == (M >= 4 && M <= 8));
+        assert(ds41::l2pf_windows::w1_tail_on(true, 31u, M) == (M >= 4 && M <= 16));
         assert(!ds41::l2pf_windows::w1_tail_on(true, 31u & ~1u, M) && !ds41::l2pf_windows::w1_tail_on(true, 31u & ~8u, M));
     }
     // DS41_DECODE_M32_FAST: bit mask, default 14 since v0.13.0. 0 restores v0.12.0.

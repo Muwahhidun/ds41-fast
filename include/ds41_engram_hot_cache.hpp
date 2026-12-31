@@ -1091,8 +1091,9 @@ struct HotCacheConfig {
     bool     admit_misses_to_tier2  = true;
     // Stage B W2: 4-way 64B-aligned RowCache + decaying Count-Min Sketch Tier-2 backend
     // (Credit: NVIDIA/Flare `helios/src/engram/cache.rs`, Apache-2.0).
-    bool     use_rowcache_4way      = false;
-    bool     rowcache_cms_admission = true;
+    bool     use_rowcache_4way           = false;
+    bool     rowcache_cms_admission      = true;
+    bool     rowcache_pressure_trim_mmap = false; // Opt-in dedicated mmap backing for 4-way row payload
 };
 
 struct CacheStats {
@@ -1248,9 +1249,10 @@ public:
             tier2_.clear();
             if (cfg_.tier2_budget_bytes > 0u) {
                 RowCacheConfig rcfg{};
-                rcfg.budget_bytes         = cfg_.tier2_budget_bytes;
-                rcfg.row_bytes            = cfg_.entry_bytes;
-                rcfg.enable_cms_admission = cfg_.rowcache_cms_admission;
+                rcfg.budget_bytes              = cfg_.tier2_budget_bytes;
+                rcfg.row_bytes                 = cfg_.entry_bytes;
+                rcfg.enable_cms_admission      = cfg_.rowcache_cms_admission;
+                rcfg.enable_pressure_trim_mmap = cfg_.rowcache_pressure_trim_mmap;
                 if (!rowcache_4way_.init(rcfg)) {
                     return false;
                 }
@@ -1964,6 +1966,21 @@ public:
     }
 
     bool using_rowcache_4way() const noexcept { return cfg_.use_rowcache_4way && rowcache_4way_.is_initialized(); }
+    bool rowcache_pressure_trim_capable() const noexcept {
+        return initialized_ && cfg_.use_rowcache_4way && rowcache_4way_.pressure_trim_capable();
+    }
+    size_t rowcache_pressure_trim_max_reclaim_bytes() const noexcept {
+        if (!rowcache_pressure_trim_capable()) return 0u;
+        return rowcache_4way_.pressure_trim_max_reclaim_bytes();
+    }
+    RowCacheTrimResult try_pressure_trim_4way(size_t min_reclaim_bytes) noexcept {
+        if (!rowcache_pressure_trim_capable()) {
+            RowCacheTrimResult r{};
+            r.reason = RowCacheTrimReason::kNotCapable;
+            return r;
+        }
+        return rowcache_4way_.try_trim_tail(min_reclaim_bytes);
+    }
     EngramRowCache4Way&       rowcache_4way() noexcept       { return rowcache_4way_; }
     const EngramRowCache4Way& rowcache_4way() const noexcept { return rowcache_4way_; }
 

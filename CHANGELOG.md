@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.22.0 — 2026-12-31
+
+Up to 128 chats at once with four Sparks, much faster rewrites of whole files, an earlier first token in cached chats, and faster starts.
+
+**Faster**
+
+- **[All speeds against v0.21.0](docs/benchmarks.md#against-v0210)** with one, two, three and four Sparks (four Sparks measured on the final release build; full four-start tables for one to three Sparks were measured on an earlier v0.22.0 build with final-build verification runs documented on the same page). The output stays the same, bit for bit.
+- **Four Sparks, up to 128 chats at once:** the default is now 128 slots instead of 64 (v0.21.0 refused requests above 64 with HTTP 503). All 128 chats together reach about 656&nbsp;tok/s in the 90-second load test (compared to ~439&nbsp;tok/s for 64 active chats in v0.21.0); each individual chat runs slower at 128 chats (~6.0 vs ~7.6&nbsp;tok/s per stream, with TTFT med ~742 vs ~473&nbsp;ms and p90 ~1,719 vs ~929&nbsp;ms). At 64 chats, throughput gains 3.8% in load and 9.1% in decode (`speedbench balanced`), with p90 TTFT down 25% while median TTFT rises 24% (`605/735 → 842/826`&nbsp;ms).
+- **Four and three Sparks, copied text:** when an answer repeats a long verbatim span from the chat, far more of it is now checked in one step. On four Sparks at `T=0`, whole-file rewrites run at 610 vs 266&nbsp;tok/s (+129%) for one chat and 1,073 vs 651&nbsp;tok/s (+65%) for 64; single-file edits reach 608 vs 279 (+118%) for one chat and 1,293 vs 598 (+116%) for 16; tool-call edits gain 54% at 1 chat and 92% at 16–64 chats. At `T=1`, gains are smaller: whole-file rewrites gain 20% at 1 chat and 13% at 64, and tool-call edits gain 24–30% at 16–64 chats (while 1-chat `T=1` tool-call edits are 2.1% slower). On three Sparks (single paired run on a pre-final build, `T=0`), single-file edits gain 124% at 1 chat and 37% at 16, and tool-call edits gain 39–62%. For multi-chat runs, long copy drafts engage only after a confirmed verbatim run from an earlier phase and drop back to short drafts on any miss, keeping ordinary multi-chat code about as fast as v0.21.0.
+- **The next turn of a cached chat:** the server now continues exactly where the cached prompt ends. The first token comes 83 to 91% earlier with one, three and four Sparks, and 24 to 45% earlier with two. For a cached prompt of 32K tokens that is 0.62 → 0.07&nbsp;s with four Sparks and 8.88 → 0.99&nbsp;s with one. Short-prompt bursts bypass the 20-layer checkpoint replay so concurrent short prompts stay packed.
+- **Three Sparks, coding agents:** from the second turn on, the whole earlier prompt comes from the cache (100% instead of 77.6%). The first token comes after 0.21 instead of 0.42&nbsp;s, and a turn takes 6.1% less time.
+- **Two Sparks:** one chat is 2.6% faster on average (57.9 → 59.4&nbsp;tok/s), code 3.6%, and 16 chats together 7.3%.
+- **One Spark:** one chat is about as fast as v0.21.0 (21.8 vs 21.7–21.8&nbsp;tok/s), and 8 chats together gain about 1% (27.3 vs 27.0&nbsp;tok/s).
+- **One and four Sparks, one chat:** answers behind a long prompt are 1.9% faster with one Spark (earlier build). With four Sparks, `speedbench` code gains 1.2% (`128.9 → 130.5`&nbsp;tok/s) and average gains 0.6% (`116.3 → 117.0`&nbsp;tok/s), while single-chat prose is unchanged (`99.0 → 99.6` on `balanced`, `88.4 → 88.5` on fixed-seed `T=1`). Notable losses are listed honestly in the [benchmark tables](docs/benchmarks.md#against-v0210), including four-Spark decode after a 128K prompt (−3.4%, different texts), three-Spark decode after a 32K prompt (−4.0%) and 64-chat median TTFT (+45%), and small single-chat losses (−0.9% to −2.1% on `T=0` code/mixed and `T=1` tool-call edits).
+- **Starts:** four Sparks are ready after 31–34 instead of 50–83&nbsp;s, one Spark after 47–51 instead of 59&nbsp;s ([#127](https://github.com/knapcio/ds41-fast/issues/127), [PR #134](https://github.com/knapcio/ds41-fast/pull/134)).
+- **Reading new prompts:** four Sparks are 3.3% faster at 8K tokens and 3.2% at 128K (`16,058 → 16,570`&nbsp;tok/s), two Sparks 1.6% at 8K. With one Spark, cold prefill is 1.0–2.5% slower at 2K–32K, and with three Sparks 1.2–1.9% slower at 2K, 8K and 128K (see the tables).
+
+**Added**
+
+- **More free memory with two Sparks:** with vision on, each Spark has 1,024&nbsp;MiB more to spare, because the vision part is loaded only when it is needed.
+- **Tool calls stay in the cache:** some clients send the arguments of an earlier tool call back in another order. The server now keeps the order the model wrote, so the chat still matches its cached prompt. If the client changed a value, its version is used.
+- **Memory pressure on `/metrics`:** rank 0 shows how short of memory it is, and how many requests were refused to keep enough memory free.
+- **Per-minute usage log, rank phase timing and tool namespaces:** optional per-minute server usage totals (`DS41_USAGE_LOG`, [PR #94](https://github.com/knapcio/ds41-fast/pull/94)), opt-in per-rank aggregate phase timing ([PR #93](https://github.com/knapcio/ds41-fast/pull/93)), `prompt_logprobs` emitted-token accounting ([PR #97](https://github.com/knapcio/ds41-fast/pull/97)) and `/v1/responses` tool namespaces ([PR #100](https://github.com/knapcio/ds41-fast/pull/100)).
+- **Memory back for a picture, off by default:** with `DS41_ENGRAM_PRESSURE_TRIM=1`, an idle server that is short of memory for a new picture gives back part of its Engram cache.
+
+**Fixed**
+
+- **Long runs that ended with a timeout** ([#125](https://github.com/knapcio/ds41-fast/issues/125)): this should no longer happen. The GPU and the network now both wait up to 30&nbsp;s, a full send queue is tried again with growing pauses, and a lost Spark is noticed while nothing runs (`DS41_LINK_GUARD`, now on by default). A 90-minute test on two Sparks (earlier v0.22.0 build, before the 30&nbsp;s timeout alignment) answered all 559 requests without an error, and a 15-minute sustained 128-chat test with thinking on four Sparks (final build) answered all 2,249 requests with 0 errors and flat throughput (610–615&nbsp;tok/s steady state across minutes 3–14, 21.0–21.9&nbsp;GiB free RAM left per Spark).
+- **Network between the Sparks:** the size of every transfer is checked, the first error is the one reported, and the right RoCE address is chosen and checked for each device. The network threads also check their real-time limits.
+- **Memory while chats grow:** the server keeps room for the running answers, and every Spark holds back the memory that vision will need.
+
+**Removed:** five experimental switches that were off by default and made the engine slower ([PR #131](https://github.com/knapcio/ds41-fast/pull/131), [PR #133](https://github.com/knapcio/ds41-fast/pull/133)).
+
+**Not changed:** JSON schemas are still enforced only with `DS41_JSON_SCHEMA=1`.
+
+**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0220)). A Spark with this version and one with v0.21.0 or older refuse to start together (startup protocol 31). The packs stay the same. With four Sparks, look at `DS41_MAX_SLOTS` in your `cluster.conf`: the old example had `64` there, and that line still counts. Set it to `128` for the new default, or leave `64` to stay as before.
+
 ## v0.21.0 — 2026-12-29
 
 Faster long prompts with two Sparks, faster answers with one, larger requests and more new pictures with two and four, WebP pictures, and many repairs.

@@ -149,7 +149,7 @@ class EngramShaTests(unittest.TestCase):
         """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
         (self.work / "proc").mkdir()
         (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
-        for world, rest in ((3, 6512), (4, 3512)):  # with 512 MiB more, the floor of the engine
+        for world, rest in ((3, 7152), (4, 3512)):  # with 512 MiB more, the floor of the engine
             with self.subTest(world=world):
                 self.make_pack(world)
                 fits = 102400 - rest - 3072
@@ -292,7 +292,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.21.0 TP4", out)
+            self.assertIn("v0.22.0 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -300,8 +300,8 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out.count("--bind"), 1)
             self.assertIn("--bind 127.0.0.1:8200", out)
             self.assertEqual(out.count("--worker"), 3)
-            self.assertEqual(out.count("--max-slots 64 "), 4)
-            for key in ("MAX_SLOTS=64", "KV_TOKENS=20971520", "MAX_MODEL_LEN=1048576",
+            self.assertEqual(out.count("--max-slots 128 "), 4)
+            for key in ("MAX_SLOTS=128", "KV_TOKENS=20971520", "MAX_MODEL_LEN=1048576",
                         "BATCH_INVARIANT_EXACT=1", "KV_PACKED_ONLY=1", "CDFP16_RS=0",
                         "W2_DIRECT_MR_CDFP16=0", "ENGRAM_CACHE_MIB=8192", "SPEC_MEM=0",
                         "ENGRAM_SAFETY_FLOOR_MIB=4096", "KV_VMM=1", "CONC_UNIFY=1",
@@ -314,13 +314,13 @@ class LauncherTests(unittest.TestCase):
                          "DS41_SPEC_VERIFY_MODE=", "DS41_PROFILE_SKEW="):
             self.assertNotIn(promoted, out, promoted)
         self.assertEqual(self.invoke(script=STOP, config=EXAMPLE.read_text()).count("acquire "), 4)
-        # Opt-in DS41_MAX_SLOTS=128 via CLI and env; default remains 64.
-        out_128_cli = self.invoke("--max-slots=128")
-        self.assertEqual(out_128_cli.count("--max-slots 128 "), 4)
-        self.assertEqual(out_128_cli.count("DS41_MAX_SLOTS=128 "), 4)
-        out_128_env = self.invoke(DS41_MAX_SLOTS="128")
-        self.assertEqual(out_128_env.count("--max-slots 128 "), 4)
-        self.assertEqual(out_128_env.count("DS41_MAX_SLOTS=128 "), 4)
+        # Explicit DS41_MAX_SLOTS=64 override via CLI and env; TP4 default is 128.
+        out_64_cli = self.invoke("--max-slots=64")
+        self.assertEqual(out_64_cli.count("--max-slots 64 "), 4)
+        self.assertEqual(out_64_cli.count("DS41_MAX_SLOTS=64 "), 4)
+        out_64_env = self.invoke(DS41_MAX_SLOTS="64")
+        self.assertEqual(out_64_env.count("--max-slots 64 "), 4)
+        self.assertEqual(out_64_env.count("DS41_MAX_SLOTS=64 "), 4)
 
     def check_metadata_preflight(self, start, world):
         # Run the remote preflight locally. A missing manifest stops valid cases before startup.
@@ -991,16 +991,16 @@ case "$script" in
                              ("v0.20.1", True), ("v0201", True),
                              ("v0.20.2", True), ("v0202", True),
                              ("v0.20.3", True), ("v0203", True),
-                             ("v0.20.4", True), ("v0204", True), ("v0.21.0", False), ("v0210", False)):
+                             ("v0.20.4", True), ("v0204", True), ("v0.21.0", True), ("v0210", True), ("v0.22.0", False), ("v0220", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
         for version, old in (("v0.9.0", True), ("v0190", True), ("v0.20.0", True), ("v0200", True), ("v0.20.2", True),
                              ("v0202", True), ("v0.20.3", True), ("v0203", True), ("v0.20.4", True), ("v0204", True),
-                             ("v0.21.0", False), ("v0210", False)):
+                             ("v0.21.0", True), ("v0210", True), ("v0.22.0", False), ("v0220", False)):
             with self.subTest(server=version):
-                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.21.0.so\n")
+                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.22.0.so\n")
                 self.assertEqual(f"{older} (ds41-serve-{version})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
@@ -1030,7 +1030,7 @@ case "$script" in
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.21.0 TP4", out)
+        self.assertIn("v0.22.0 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)
