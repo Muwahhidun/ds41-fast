@@ -1,4 +1,4 @@
-//! `DS41_WAITLIST`: requests that came while all places were taken wait here instead of being refused.
+//! `DS41_WAITLIST`: eligible requests can wait for a slot or for active KV reservations to be released.
 //!
 //! Only the driver thread touches the list. The thread of each request waits for its answer as before and watches its client.
 //! Nothing is sent to the client before the engine has taken the request, so a refusal after the wait is still a plain 503 or 529.
@@ -201,6 +201,7 @@ impl Shared {
 pub struct WaitList {
     limits: Limits,
     jobs: VecDeque<SubmitJob>, // by arrival
+    bypass: Option<(u64, usize)>, // oldest blocked request and number of passes
     bytes: usize,
     next_sweep: Instant,
     shared: Arc<Shared>,
@@ -209,7 +210,7 @@ pub struct WaitList {
 impl WaitList {
     pub fn new(limits: Limits) -> Self {
         let shared = Arc::new(Shared { on: limits.requests > 0, ..Shared::default() });
-        Self { limits, jobs: VecDeque::new(), bytes: 0, next_sweep: Instant::now(), shared }
+        Self { limits, bypass: None, jobs: VecDeque::new(), bytes: 0, next_sweep: Instant::now(), shared }
     }
 
     pub fn shared(&self) -> Arc<Shared> {
@@ -232,7 +233,7 @@ impl WaitList {
             && job.arrived.is_some()
             && job.client.socket.is_some()
             && !job.grammar.as_ref().is_some_and(Constraint::has_schema) // nobody counts the memory of a compiled schema
-            && job.prompt_ids.len().saturating_add(job.params.max_tokens.max(0) as usize) <= self.limits.tokens
+            && job.kv_tokens() <= self.limits.tokens
     }
 
     /// Takes a request in, by arrival: one with a picture comes back here if the engine had to ask for its pixels.
@@ -251,8 +252,28 @@ impl WaitList {
         self.publish();
     }
 
-    pub fn pop(&mut self) -> Option<SubmitJob> {
-        let job = self.jobs.pop_front()?;
+    #[cfg(test)]
+    fn pop(&mut self) -> Option<SubmitJob> {
+        self.pop_ready(usize::MAX)
+    }
+
+    /// Keep FIFO except for bounded backfill under temporary KV pressure.
+    /// No repeated FFI submits while the same reservations are still held.
+    pub fn pop_ready(&mut self, free: usize) -> Option<SubmitJob> {
+        const MAX_BYPASS: usize = 2;
+        let head = self.jobs.front()?;
+        let index = if head.kv_tokens() <= free {
+            self.bypass = None;
+            0
+        } else {
+            let id = head.params.request_id;
+            let passes = self.bypass.filter(|p| p.0 == id).map_or(0, |p| p.1);
+            if passes >= MAX_BYPASS { return None; }
+            let at = self.jobs.iter().position(|j| j.kv_tokens() <= free)?;
+            self.bypass = Some((id, passes + 1));
+            at
+        };
+        let job = self.jobs.remove(index)?;
         self.bytes -= bytes(&job);
         self.publish();
         Some(job)

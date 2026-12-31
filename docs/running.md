@@ -505,8 +505,9 @@ DS41_ENV=(DS41_WAITLIST=64)
 | `DS41_WAITLIST_SECS` | `45` | Longest wait. Many proxies give up after 60&nbsp;s of silence |
 | `DS41_WAITLIST_MIB` | `128` | Memory for all that wait: the request as it came, its tokens, its pictures and, for `/v1/responses`, its input as it is kept for the store. 64 prompts of 262,144 tokens need about 128&nbsp;MiB |
 
-- First come, first served. When the list is full or the wait is over, the client gets the same 503 or 529 as without a list.
-- Only a missing slot makes a request wait. A wrong request, one that is longer than the context memory, a stopped engine or a server that is shutting down is answered at once. Too little memory gives the usual error when the turn comes.
+- An eligible request can wait for a running slot or for other requests to release their logical KV reservations. Count the prompt plus the full output limit for each active request, even if it has generated very little so far. A request that exceeds the pool or the context limit on its own cannot wait.
+- Requests normally start in arrival order. If the oldest request is blocked on KV, up to two smaller requests that fit can pass it. The next ones wait for the oldest request to get its turn or leave the list.
+- The engine still checks memory at admission. A full list or an expired wait gives the usual 503 or 529. Invalid input, shutdown and hard memory limits keep their usual error handling.
 - Until a request starts, the server sends nothing, not even the header of a stream. So a refusal is always a real error, never a broken stream. The client must allow that much silence.
 - A client that hangs up leaves the list within about a quarter of a second and never starts. Only if it had sent more on the same connection behind its request, the server cannot see that, as without a list.
 - Requests with `echo` or an enforced JSON schema never wait and get the 503 at once, because the list cannot count their memory.
