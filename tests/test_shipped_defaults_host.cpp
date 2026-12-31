@@ -483,6 +483,7 @@ std::vector<Row> table() {
         {"DS41_DSPARK_BLK_BY_CHATS", "0", kOptIn, [] { return b(ds41::predraft_p27d::env_dspark_blk_by_chats(2)); }},
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
+        {"DS41_LONGCTX_M9_CAP", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().longctx_m9_cap); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
         {"DS41_EDIT_COPY", "1", kOn, [] {
              using ds41::edit_copy::Config;

@@ -400,10 +400,12 @@ bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
         ForwardOutput fo{};
         fo.skip_lm_head = true;
         l20_frontier_active_ = true;
-        const bool ok = forward_tokens(slots.data(), tokens.data(), positions.data(), M, nullptr, &fo, nullptr, nullptr, err_out,
-                                       static_cast<uint32_t>(rs.prompt_len));
-        l20_frontier_active_ = false;
-        return ok;
+        struct FrontierGuard {
+            bool& flag;
+            ~FrontierGuard() noexcept { flag = false; }
+        } frontier_guard{l20_frontier_active_};
+        return forward_tokens(slots.data(), tokens.data(), positions.data(), M, nullptr, &fo, nullptr, nullptr, err_out,
+                              static_cast<uint32_t>(rs.prompt_len));
     }
     if (!check_cuda(cudaStreamSynchronize(stream_), "sync run_l20_resume", err_out)) {
         mark_teardown_quarantined();

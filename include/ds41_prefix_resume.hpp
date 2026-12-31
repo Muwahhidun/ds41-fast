@@ -434,12 +434,13 @@ private:
 // Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
 // Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
 // Version 8: CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass, DS41_PREFIX_MICRO_CONT).
+// Version 9: CMD_ADOPT_PARKED bit 20 (kAdoptFlagGlpDisable, dual-GLP non-GLP resume guard).
 // Ranks that disagree about one of these toggles fail at boot. Each has its own bit:
 //   0x00100000 share, 0x00200000 park,
 //   0x00400000 inflight (DS41_PREFIX_INFLIGHT_SHARE, only with level > 0): a CMD_ADOPT_PARKED resume
 //              may name a live donor slot; the wire format is the same,
 //   0x00800000 micro (DS41_PREFIX_MICRO_CONT).
-inline constexpr uint64_t kResumeProtoVersion = 8;
+inline constexpr uint64_t kResumeProtoVersion = 9;
 inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false,
                                             bool inflight = false, bool micro = false) noexcept {
     return (level <= 0 && !share && !park && !micro)
@@ -504,9 +505,18 @@ inline constexpr uint32_t kAdoptFlagShare = 0x00020000u;
 inline constexpr uint32_t kAdoptFlagL20 = 0x00040000u;
 // TP4 kept prompt-end tail checkpoint: payload int32 {c, prompt_len, donor_slot}.
 // Ranks agree at startup on ds41::kept_end::startup_tag.
-inline constexpr uint32_t kAdoptFlagKeptEnd = 0x00080000u;
-inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20 | kAdoptFlagKeptEnd;
+inline constexpr uint32_t kAdoptFlagKeptEnd    = 0x00080000u;
+// Dual-GLP mode: request resuming via CMD_ADOPT_PARKED is an unsteered stock request
+// (matches kFwdFlagGlpDisable so workers disable GLP steering during L20/kept resume).
+inline constexpr uint32_t kAdoptFlagGlpDisable = 0x00100000u;
+inline constexpr uint32_t kAdoptFlagMask       = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20 | kAdoptFlagKeptEnd;
 inline constexpr bool adopt_has_payload(uint32_t flags) noexcept { return (flags & kAdoptFlagMask) != 0u; }
+inline constexpr uint32_t adopt_glp_flag(bool glp_loaded_active, bool req_glp_active) noexcept {
+    return (glp_loaded_active && !req_glp_active) ? kAdoptFlagGlpDisable : 0u;
+}
+inline constexpr bool adopt_glp_active(bool glp_loaded_active, uint32_t flags) noexcept {
+    return glp_loaded_active && ((flags & kAdoptFlagGlpDisable) == 0u);
+}
 
 // DS41_PREFIX_SHARE (default 1; "0" = consuming adoption as before).
 inline bool share_enabled_from_env() noexcept {

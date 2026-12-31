@@ -105,7 +105,7 @@ struct TpFeaturePolicy {
     bool default_followup_shared = false; // W in {3, 4}: DS41_FOLLOWUP_SHARED defaults on (4,096-row shared follow-up passes)
     bool default_packed_short   = false; // W in {3, 4}: DS41_PACKED_SHORT_PREFILL defaults on (4,096-row packed bursts + burst drain)
     bool packed_short_8k_burst  = false; // W = 4 only: widen default packed-short burst cap from 4,096 to 8,192 rows
-    bool prefix_kept_end  = false;       // W in {1, 3, 4}: keep prompt-end SWA window strips (window_0..39) for zero-replay cached TTFT
+    bool prefix_kept_end  = false;       // W in {1, 2, 3, 4}: keep prompt-end SWA window strips (window_0..39) for zero-replay cached TTFT
     bool attn_l2pf_max_m16 = false;      // W = 4: DS41_ATTN_L2PF_MAX_M defaults to 16 (W != 4 keeps 12)
     bool default_rdma_ro   = false;      // W in {2, 3, 4}: DS41_RDMA_RELAXED_ORDERING defaults to 3 (TX + CQE-ordered RX; never slab_mr)
     bool default_greedy_tree_v2 = false; // W in {2, 3, 4}: DS41_GREEDY_TREE_V2 defaults on
@@ -165,7 +165,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.default_followup_shared = resident_ring;
     p.default_packed_short   = resident_ring;
     p.packed_short_8k_burst  = four;
-    p.prefix_kept_end   = resident_ring || (c.world_size == 1);
+    p.prefix_kept_end   = valid;
     p.attn_l2pf_max_m16 = four;
     p.default_rdma_ro   = (c.world_size >= 2);
     p.default_greedy_tree_v2 = (c.world_size >= 2);

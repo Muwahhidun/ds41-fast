@@ -57,8 +57,12 @@ struct StaticSpecCostTable {
     double draft_base_ms  = 2.10;
     double draft_per_k_ms = 0.25;
 
+    // Long-context KV floor curve at {16K, 32K, 64K, 128K} (us) for M <= 8 MXFP4 CSA2
+    // certified-pruned radix indexing + top-512 sparse attention (+0.5 / +1.5 / +3.5 / +7.5 ms
+    // over the 29.0 ms short-context floor, 62.5 us/1K above 8K), replacing the legacy pre-MXFP4
+    // dense scan curve ({44, 58, 80, 122} ms) that understated lambda ~4x at 128K.
     static constexpr int32_t kPositions[5] = {8192, 16384, 32768, 65536, 131072};
-    int64_t long_floor_us[4] = {44000, 58000, 80000, 122000};
+    int64_t long_floor_us[4] = {29500, 30500, 32500, 36500};
 
     static StaticSpecCostTable from_env(const tp3_cost::Scale& scale = {}) noexcept {
         StaticSpecCostTable tbl{};

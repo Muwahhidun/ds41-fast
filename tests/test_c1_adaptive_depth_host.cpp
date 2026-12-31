@@ -1,5 +1,6 @@
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_opt_tree.hpp"
+#include "ds41_request_spec_state.hpp"
 #include "ds41_startup_agree.hpp"
 
 #include <cassert>
@@ -7,7 +8,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <memory>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -27,6 +32,7 @@ void clear_adapt_env() noexcept {
     const char* keys[] = {
         "DS41_C1_ADAPT_DEPTH",
         "DS41_C1_ADAPT_MAX_K",
+        "DS41_LONGCTX_M9_CAP",
         "DS41_C1_PLD",
         "DS41_C1_PLD_STOCHASTIC",
         "DS41_C1_PLD_MIN_MATCH",
@@ -42,6 +48,7 @@ void test_defaults_and_startup_digest() {
     const C1AdaptConfig def = C1AdaptConfig::from_env();
     assert(def.adapt_depth);
     assert(def.adapt_max_k == 8);
+    assert(def.longctx_m9_cap);
     assert(def.pld_enabled);
     assert(def.pld_stochastic);
     assert(def.pld_min_match == 6);
@@ -95,6 +102,13 @@ void test_defaults_and_startup_digest() {
     // Changing any policy knob changes the digest.
     setenv("DS41_C1_ADAPT_MAX_K", "7", 1);
     assert(C1AdaptConfig::from_env().digest_u64() != d_ad);
+    unsetenv("DS41_C1_ADAPT_MAX_K");
+
+    setenv("DS41_LONGCTX_M9_CAP", "0", 1);
+    const C1AdaptConfig c_nocap = C1AdaptConfig::from_env();
+    assert(!c_nocap.longctx_m9_cap);
+    assert(c_nocap.digest_u64() != d_ad);
+    unsetenv("DS41_LONGCTX_M9_CAP");
 
     clear_adapt_env();
     setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
@@ -678,6 +692,105 @@ void test_long_copy_target() {
     assert(!st.last_pld_full);
 }
 
+void test_longctx_m9_cap_and_kv_floor_lambda() {
+    clear_adapt_env();
+    const C1AdaptConfig def = C1AdaptConfig::from_env();
+    assert(def.longctx_m9_cap);
+    assert(def.adapt_max_k == 8);
+
+    // 1. Short-context (< 16384) K=8 behavior is completely untouched.
+    for (int32_t pos : {0, 1024, 8192, 16383}) {
+        assert(def.effective_max_k(pos) == 8);
+    }
+    // 2. Long-context (>= 16384) caps C=1 neural K <= 7 (M <= 8) by default.
+    for (int32_t pos : {16384, 32768, 65536, 131072}) {
+        assert(def.effective_max_k(pos) == 7);
+    }
+
+    // Opt-out via DS41_LONGCTX_M9_CAP=0 restores K=8 at long context for A/B ablation
+    // and changes the startup agreement digest so all ranks must agree.
+    setenv("DS41_LONGCTX_M9_CAP", "0", 1);
+    const C1AdaptConfig uncapped = C1AdaptConfig::from_env();
+    assert(!uncapped.longctx_m9_cap);
+    assert(uncapped.digest_u64() != def.digest_u64());
+    for (int32_t pos : {0, 16384, 32768, 131072}) {
+        assert(uncapped.effective_max_k(pos) == 8);
+    }
+    clear_adapt_env();
+
+    // 3. Stage A, post-verify escalation, Stage B linear/tree, and extend_full_draft
+    //    never cross M=8 -> M=9 at long context (>= 16K) while short context stays at K=8.
+    const TreeCostV2Config four = prices(4);
+    const ds41::StaticSpecCostTable st_cost{};
+    const double kv_32k_ms  = static_cast<double>(st_cost.floor_us(32768)  - st_cost.floor_us(0)) * 0.001;
+    const double kv_128k_ms = static_cast<double>(st_cost.floor_us(131072) - st_cost.floor_us(0)) * 0.001;
+    assert(std::fabs(kv_32k_ms - 1.5) < 1e-9);
+    assert(std::fabs(kv_128k_ms - 7.5) < 1e-9);
+
+    auto st = std::make_unique<C1AdaptiveDepthState>();
+    st->reset(5);
+    for (int i = 0; i < 8; ++i) st->neural_surv.observe(7, 7);
+    st->current_k = 8;
+
+    // Short context (< 16384): Stage A selects K=8 cleanly.
+    assert(st->select_neural_width(def, four, 5, 8, 0.0, 0.25, true, nullptr, 0) == 8);
+    assert(st->select_neural_width(def, four, 5, 8, 0.0, 0.25, true, nullptr, 16383) == 8);
+    // Long context (>= 16384): Stage A caps at K=7 (M=8) with default cap, K=8 when opted out.
+    assert(st->select_neural_width(def, four, 5, 8, kv_32k_ms, 0.25, true, nullptr, 16384) == 7);
+    assert(st->select_neural_width(def, four, 5, 8, kv_32k_ms, 0.25, true, nullptr, 32768) == 7);
+    assert(st->select_neural_width(def, four, 5, 8, kv_128k_ms, 0.25, true, nullptr, 131072) == 7);
+    assert(st->select_neural_width(uncapped, four, 5, 8, kv_128k_ms, 0.25, true, nullptr, 131072) == 8);
+
+    // Post-verify observe_neural_step does not escalate current_k past 7 at long context.
+    C1AdaptiveDepthState st_lctx{};
+    st_lctx.reset(5);
+    st_lctx.observe_neural_step(5, 5, 6, 33.0, 5, def, 32768);
+    assert(st_lctx.current_k == 7);
+    st_lctx.observe_neural_step(7, 7, 8, 36.0, 5, def, 32768);
+    st_lctx.observe_neural_step(7, 7, 8, 36.0, 5, def, 32768);
+    assert(st_lctx.current_k == 7);
+
+    // Stage B select_verify_k_linear & extend_full_draft stay at K <= 7 when given effective_max_k(131072).
+    const float sure[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    assert(ds41::c1::select_verify_k_linear(8, sure, four, 0.0, nullptr, false,
+                                            def.effective_max_k(16383), true) == 8);
+    assert(ds41::c1::select_verify_k_linear(8, sure, four, kv_128k_ms, nullptr, false,
+                                            def.effective_max_k(131072), true) == 7);
+    const auto ext_short = ds41::c1::extend_full_draft(
+        5, def.effective_max_k(8192), 8, sure, 1.0, 100.0, four);
+    const auto ext_long = ds41::c1::extend_full_draft(
+        5, def.effective_max_k(131072), 8, sure, 1.0, 100.0, four);
+    assert(5 + ext_short.add == 8);
+    assert(5 + ext_long.add == 7);
+
+    // 4. Recalibrated StaticSpecCostTable::long_floor_us keeps lambda and TreeRenewalState
+    //    hurdle sane at 32K and 128K (not collapsed 4x by the legacy +93 ms curve).
+    const auto ev_short = st->evaluate_k8_option_stage_a(four, 0.0, 0.25, true);
+    const auto ev_32k   = st->evaluate_k8_option_stage_a(four, kv_32k_ms, 0.25, true);
+    const auto ev_128k  = st->evaluate_k8_option_stage_a(four, kv_128k_ms, 0.25, true);
+    assert(ev_32k.lambda > 0.90 * ev_short.lambda && ev_32k.lambda < ev_short.lambda);
+    assert(ev_128k.lambda > 0.78 * ev_short.lambda && ev_128k.lambda < ev_32k.lambda);
+
+    ds41::c1::TreeRenewalState ren{};
+    ren.reset(four);
+    for (int i = 0; i < 64; ++i) {
+        const double t_128k_ms = static_cast<double>(
+            four.step_us(5, 0, 0, st_cost.floor_us(131072) - st_cost.floor_us(0))) * 0.001;
+        ren.observe_step(four, 4, 4.0, t_128k_ms, true);
+    }
+    const double hurdle_128k = ren.current_hurdle_tps(four);
+    assert(hurdle_128k > 95.0 && hurdle_128k < 120.0);
+
+    // 5. Engine wiring guard: every C=1 K=8 / long-draft site in 12_step_tp4.cuh uses effective_max_k.
+    std::ifstream step_f("src/engine/12_step_tp4.cuh");
+    assert(step_f.good());
+    std::ostringstream ss;
+    ss << step_f.rdbuf();
+    const std::string step_src = ss.str();
+    assert(step_src.find("c1_adapt_cfg.adapt_max_k") == std::string::npos);
+    assert(step_src.find("c1_adapt_cfg.effective_max_k(") != std::string::npos);
+}
+
 void test_spec_stats_accounting() {
     C1SpecStats stats{};
     ds41::c1::PldSelection s_full{}; s_full.kind = PldDecisionKind::FullHit; s_full.use_pld = true;
@@ -715,6 +828,7 @@ int main() {
     test_k8_unlock_drops_the_margin();
     test_pld_selection_economics_and_cooldown();
     test_long_copy_target();
+    test_longctx_m9_cap_and_kv_floor_lambda();
     test_spec_stats_accounting();
     std::puts("test_c1_adaptive_depth_host: ALL PASSED");
     return 0;

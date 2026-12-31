@@ -39,9 +39,9 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Update `ds41-serve`, `libds41_fast.so`, and the launcher `scripts/` directory together.
 
-**v0.22.0 has startup protocol revision 31, v0.21.0 has 30, v0.20.4 has 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
+**v0.22.1 has startup protocol revision 31 (prefix-resume protocol 9), v0.22.0 has 31 (prefix-resume 8), v0.21.0 has 30, v0.20.4 has 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and v0.22.1 refuses to start with v0.22.0 or older.
 
-**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, and those of v0.20.4, v0.21.0 and v0.22.0 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
+**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, and those of v0.20.4, v0.21.0, v0.22.0 and v0.22.1 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
 2. Check out the new release (refreshing the whole `scripts/` directory) and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
@@ -57,6 +57,10 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** always refresh the whole `scripts/` directory before restarting. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.22.1
+
+The same steps as for v0.22.0 below. Both `ds41-serve` and `libds41_fast.so` are updated, and v0.22.1 refuses to start with a rank running v0.22.0 or older (prefix-resume protocol 9). Packs and settings stay as they are.
 
 ### Upgrading to v0.22.0
 

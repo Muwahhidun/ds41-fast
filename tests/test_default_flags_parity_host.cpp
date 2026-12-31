@@ -166,6 +166,7 @@ int main() {
         "DS41_W4_PRUNE_STATS",
         "DS41_C1_ADAPT_DEPTH",
         "DS41_C1_ADAPT_MAX_K",
+        "DS41_LONGCTX_M9_CAP",
         "DS41_C1_PLD",
         "DS41_C1_PLD_STOCHASTIC",
         "DS41_C1_PLD_MIN_MATCH",
@@ -297,6 +298,7 @@ int main() {
         const auto c1a = ds41::c1::C1AdaptConfig::from_env();
         assert(c1a.adapt_depth == true);
         assert(c1a.adapt_max_k == 8);
+        assert(c1a.longctx_m9_cap == true);
         assert(c1a.pld_enabled == true);
         assert(c1a.pld_stochastic == true);
         assert(c1a.pld_min_match == 6);
@@ -498,6 +500,7 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1junk") == false);
     // v0.11.0 explicit =0 rollback overrides:
     setenv("DS41_C1_ADAPT_DEPTH", "0", 1);
+    setenv("DS41_LONGCTX_M9_CAP", "0", 1);
     setenv("DS41_C1_PLD", "0", 1);
     setenv("DS41_C1_PLD_STOCHASTIC", "0", 1);
     setenv("DS41_LMHEAD_PDL", "0", 1);
@@ -505,6 +508,7 @@ int main() {
     {
         const auto c1a_off = ds41::c1::C1AdaptConfig::from_env();
         assert(c1a_off.adapt_depth == false);
+        assert(c1a_off.longctx_m9_cap == false);
         assert(c1a_off.pld_enabled == false);
         assert(c1a_off.pld_stochastic == false);
         assert(c1a_off.digest_u64() == 0ULL);
@@ -512,6 +516,7 @@ int main() {
         assert(ds41::multislot_sync::env_kv_batch_snapshot() == false);
     }
     unsetenv("DS41_C1_ADAPT_DEPTH");
+    unsetenv("DS41_LONGCTX_M9_CAP");
     unsetenv("DS41_C1_PLD");
     unsetenv("DS41_C1_PLD_STOCHASTIC");
     unsetenv("DS41_LMHEAD_PDL");
