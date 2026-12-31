@@ -25,6 +25,13 @@ static __global__ void idx_split_unpack_kernel(const int32_t* __restrict__ packe
     const auto* cuts = positions + IdxSplit::cuts;
     const int row = cuts[rank] + j;
     if (row >= cuts[rank + 1]) return;
+    // If the ring already latched an async fault (e.g., timeout skipping RX write),
+    // do not consume stale valid keys from an earlier layer; preserve the fault code.
+    const bool ring_bad = (threadIdx.x == 0) && ds41::router_guard::ring_faulted();
+    if (__syncthreads_or(ring_bad)) {
+        if (threadIdx.x == 0) counts[row] = 0;
+        return;
+    }
     const int32_t* in = packets + (rank * gridDim.x + j) * IdxSplit::words;
     const int n = in[kIndexTopK];
     // A failed ring can leave old scratch in the receive buffer. Never

@@ -7,7 +7,8 @@
 // Promoted defaults (v0.11.0) with explicit =0 rollback overrides:
 //   DS41_C1_ADAPT_DEPTH=1     (enable two-stage C=1 adaptive K=5..8 controller; default 1)
 //   DS41_C1_ADAPT_MAX_K=8     (max width in [5..8]; default 8; K=8 is linear-only)
-//   DS41_C1_K8_UNLOCK_TP3=1   (three ranks only: K=8 without the 5% lead below, see ds41_tp3_cost_scale.hpp)
+//   DS41_C1_K8_UNLOCK_TP3=1   (two/three ranks: drops the untested K=8 option margin & uses the lower M=9 estimate, see ds41_tp3_cost_scale.hpp)
+//   DS41_W4_K8_UNLOCK=0       (opt-in, four ranks: drops the untested K=8 option margin + 36.10 ms initial M=9 estimate pending live 4-node timing; pair with DS41_MHC_SHARDED_M9=1; default 0)
 //   DS41_C1_PLD=1             (enable allocation-free indexed PLD with neural bypass; default 1)
 //   DS41_C1_PLD_STOCHASTIC=1  (enable Shared-Gumbel T>0 PLD for top_p==1.0 && top_k==0; default 1)
 //   DS41_C1_PLD_MIN_MATCH=6   (minimum suffix match length for full PLD hit, [4..64])
@@ -286,11 +287,29 @@ struct PldSelection {
 // Strictly per-request C=1 adaptive depth + PLD controller state.
 // Owned inside ActiveReq; zero heap allocations; 100% BINV=1 deterministic.
 struct C1AdaptiveDepthState {
-    static constexpr double kPromotionMargin    = 1.05; // 5% hysteresis / promotion gate
-    static constexpr int    kCooldownSteps      = 2;
-    static constexpr int    kStrongMatchBypass  = 16;
-    static constexpr double kNeuralPriorP       = 0.80;
-    static constexpr double kPriorWeight        = 2.0;
+    static constexpr double kPromotionMargin            = 1.05; // partial-PLD throughput margin (5% lead on partial hits)
+    // Two-stage K=8 option-pricing margin (in expected tokens) on an untested first-time purchase
+    // when !k8_unlocked. Replaces the multiplicative 1.05 whole-step hurdle (which demanded
+    // E8/E7 > 1.167 > 9/8 = 1.125 and mathematically deadlocked K=8 at short contexts) with a
+    // conservative marginal token cushion while rejecting prose/marginal streams.
+    static constexpr double kUntestedOptionMarginTokens = 0.065;
+    static constexpr int    kCooldownSteps              = 2;
+    static constexpr int    kStrongMatchBypass          = 16;
+    static constexpr double kNeuralPriorP               = 0.80;
+    static constexpr double kPriorWeight                = 2.0;
+
+    struct K8OptionEval {
+        double lambda         = 0.0; // baseline K=7 tok/ms hurdle (E7 / T7)
+        double delta_d_ms     = 0.0; // Stage A draft purchase cost (not double-counted)
+        double delta_v9_ms    = 0.0; // Stage B incremental verify-only cost M=8 -> M=9
+        double delta_e_1_7    = 0.0; // expected change in E_{1:7} under 8-row bidirectional draft
+        double delta_v_common = 0.0; // expected change in common verify time for prefix 1..7
+        double p_use8         = 0.0; // probability Stage B exercises row 9
+        double s8_cond        = 0.0; // conditional E[S_8 | use8]
+        double option_surplus = 0.0; // G = dE_{1:7} - lambda*(dD + dV_common) + p_use8*(s8_cond - lambda*dV9)
+        double margin_tokens  = 0.0; // required positive cushion (0 when tested or unlocked)
+        bool   buy_k8         = false;
+    };
 
     CensoredSurvivalWindow neural_surv{};
     CensoredSurvivalWindow pld_surv{};
@@ -340,24 +359,65 @@ struct C1AdaptiveDepthState {
         return std::max(5.0, cost_v2.primary_ms(k) + kv);
     }
 
+    // Stage A two-stage option pricing for purchasing K=8 draft depth before DSpark:
+    //   G = dE_{1:7} - lambda * (dD + dV_common) + P(use8) * E[S_8 - lambda * dV_9 | use8]
+    // Separates the Stage A draft purchase cost `dD` from the Stage B verify-only delta `dV_9`
+    // (removing double-counting of `draft_delta_ms` on top of full-step `step_ms[9]`), applies
+    // separate paired `dV_9` for `DS41_MHC_SHARDED_M9=0/1`, and uses the exact Jensen lower bound
+    // `E[max(0, S_8^{post} - lambda * dV_9)] >= max(0, s8 - lambda * dV_9)`.
+    K8OptionEval evaluate_k8_option_stage_a(
+        const TreeCostV2Config& cost_v2,
+        double kv_delta_ms = 0.0,
+        double draft_delta_ms = TreeCostV2Config::kDefaultK8DraftMs,
+        bool m9_sharded = false,
+        const double* plant_t_ms = nullptr,
+        double delta_e_1_7 = 0.0,
+        double delta_v_common_ms = 0.0
+    ) const noexcept {
+        K8OptionEval out{};
+        const double e7 = neural_surv.expected_emit(7, kNeuralPriorP, kPriorWeight);
+        const double e8 = neural_surv.expected_emit(8, kNeuralPriorP, kPriorWeight);
+        const double kv = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
+        const double t7 = std::max(5.0, cost_v2.primary_ms(7, plant_t_ms) + kv);
+        const double lambda = e7 / t7;
+        const double s8 = std::clamp(e8 - e7, 0.0, 1.0);
+
+        const double raw_dt = std::max(0.25, cost_v2.primary_ms(8, plant_t_ms) - cost_v2.primary_ms(7, plant_t_ms));
+        const double d_in = (std::isfinite(draft_delta_ms) && draft_delta_ms > 0.0) ? draft_delta_ms : 0.0;
+        const double d_stage_a = std::min(d_in, std::max(0.0, raw_dt - 0.25));
+        const double dv9 = cost_v2.m9_verify_delta_ms(m9_sharded, d_stage_a, plant_t_ms);
+        const double de17 = std::isfinite(delta_e_1_7) ? delta_e_1_7 : 0.0;
+        const double dvc  = std::isfinite(delta_v_common_ms) ? delta_v_common_ms : 0.0;
+
+        const double stage_b_net = s8 - lambda * dv9;
+        const double p_use8 = (stage_b_net > 0.0) ? 1.0 : 0.0;
+        const double surplus = de17 - lambda * (d_stage_a + dvc) + p_use8 * stage_b_net;
+        const double margin = (m9_tested || cost_v2.k8_unlocked) ? 0.0 : kUntestedOptionMarginTokens;
+
+        out.lambda         = lambda;
+        out.delta_d_ms     = d_stage_a;
+        out.delta_v9_ms    = dv9;
+        out.delta_e_1_7    = de17;
+        out.delta_v_common = dvc;
+        out.p_use8         = p_use8;
+        out.s8_cond        = s8;
+        out.option_surplus = surplus;
+        out.margin_tokens  = margin;
+        out.buy_k8         = (stage_b_net > 0.0) && (surplus > margin);
+        return out;
+    }
+
     // Independent profitability gate for promoting K=7 (M=8) -> K=8 (M=9).
-    // Uses frozen TreeCostV2Config (with calibrated/default M=9 price) + request-local
-    // censored survival; requires 5% predicted tok/s gain when M=9 is untested (not with
-    // cost_v2.k8_unlocked), and retains K=7 on ties.
+    // Uses two-stage option pricing over frozen TreeCostV2Config + request-local censored survival.
     bool m9_passes_profitability_gate(
         const TreeCostV2Config& cost_v2,
         double kv_delta_ms = 0.0,
-        double draft_delta_ms = 0.25
+        double draft_delta_ms = TreeCostV2Config::kDefaultK8DraftMs,
+        bool m9_sharded = false,
+        const double* plant_t_ms = nullptr
     ) const noexcept {
-        const double e7 = neural_surv.expected_emit(7, kNeuralPriorP, kPriorWeight);
-        const double e8 = neural_surv.expected_emit(8, kNeuralPriorP, kPriorWeight);
-        const double t7 = modeled_primary_ms(cost_v2, 7, kv_delta_ms);
-        const double d_extra = (std::isfinite(draft_delta_ms) && draft_delta_ms > 0.0) ? draft_delta_ms : 0.0;
-        const double t8 = modeled_primary_ms(cost_v2, 8, kv_delta_ms) + d_extra;
-        const double r7 = e7 / t7;
-        const double r8 = e8 / t8;
-        const double mult = (m9_tested || cost_v2.k8_unlocked) ? 1.0 : kPromotionMargin;
-        return r8 > r7 * mult;
+        return evaluate_k8_option_stage_a(
+            cost_v2, kv_delta_ms, draft_delta_ms, m9_sharded, plant_t_ms).buy_k8;
     }
 
     // Stage A: Select neural draft width before DSpark (K in [step_base_k .. hard_cap]).
@@ -367,7 +427,9 @@ struct C1AdaptiveDepthState {
         int step_base_k,
         int hard_cap,
         double kv_delta_ms = 0.0,
-        double draft_delta_ms = 0.25
+        double draft_delta_ms = TreeCostV2Config::kDefaultK8DraftMs,
+        bool m9_sharded = false,
+        const double* plant_t_ms = nullptr
     ) const noexcept {
         const int max_allowed = std::min(hard_cap, std::clamp(cfg.adapt_max_k,
                                                               C1AdaptConfig::kMinAdaptK,
@@ -381,7 +443,8 @@ struct C1AdaptiveDepthState {
         }
         int k = std::max(step_base_k, current_k);
         if (k >= 8) {
-            if (cfg.adapt_max_k < 8 || !m9_passes_profitability_gate(cost_v2, kv_delta_ms, draft_delta_ms)) {
+            if (cfg.adapt_max_k < 8 ||
+                !m9_passes_profitability_gate(cost_v2, kv_delta_ms, draft_delta_ms, m9_sharded, plant_t_ms)) {
                 k = 7;
             }
         }
@@ -600,8 +663,9 @@ struct C1AdaptiveDepthState {
 };
 
 // Stage B: Choose optimal linear verification length K* in [0 .. min(k_drafted, max_k_allowed)]
-// using frozen TreeCostV2Config (with real M=9 price for K=8).
-// Applies 5% promotion gate when M=9 is untested and not unlocked, and retains incumbent on ties.
+// using frozen TreeCostV2Config. For K=8 (M=9), the Stage A draft cost is already sunk, so row 9
+// competes on its incremental Stage B verify-only delta `dV_9` (accounting for DS41_MHC_SHARDED_M9)
+// against the best K<=7 incumbent, with conservative marginal token cushion when untested/locked.
 // Invalid (non-finite or negative) confidences are treated conservatively as 0.0.
 inline int select_verify_k_linear(
     int k_drafted,
@@ -610,17 +674,21 @@ inline int select_verify_k_linear(
     double kv_delta_ms = 0.0,
     const double* plant_t_ms = nullptr,
     bool m9_tested = false,
-    int max_k_allowed = C1AdaptConfig::kHardMaxK
+    int max_k_allowed = C1AdaptConfig::kHardMaxK,
+    bool m9_sharded = false
 ) noexcept {
     const int k_max = std::min(k_drafted, std::clamp(max_k_allowed, 0, C1AdaptConfig::kHardMaxK));
     if (k_max <= 0 || !conf) return 0;
     const double kv_ms = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
     const double t0 = std::max(1.0, cost_v2.primary_ms(0, plant_t_ms) + kv_ms);
-    double best_rate = 1.0 / t0;
+    double best_emit = 1.0;
+    double best_t    = t0;
+    double best_rate = best_emit / best_t;
     int best_k = 0;
     double reach = 1.0;
     double emit = 1.0;
-    for (int k = 1; k <= k_max; ++k) {
+    const int k_base_max = std::min(k_max, 7);
+    for (int k = 1; k <= k_base_max; ++k) {
         const float raw = conf[k - 1];
         const double p = (std::isfinite(raw) && raw > 0.0f)
             ? std::clamp(static_cast<double>(raw), 0.0, 1.0)
@@ -629,21 +697,42 @@ inline int select_verify_k_linear(
         emit += reach;
         const double tk = std::max(1.0, cost_v2.primary_ms(k, plant_t_ms) + kv_ms);
         const double rate = emit / tk;
-        const double req = (k == 8 && !m9_tested && !cost_v2.k8_unlocked)
-            ? (best_rate * C1AdaptiveDepthState::kPromotionMargin)
-            : best_rate;
         // Strict '>' retains incumbent on ties.
-        if (rate > req) {
+        if (rate > best_rate) {
+            best_emit = emit;
+            best_t    = tk;
             best_rate = rate;
-            best_k = k;
+            best_k    = k;
+        }
+    }
+    if (k_max >= 8) {
+        const float raw8 = conf[7];
+        const double p8 = (std::isfinite(raw8) && raw8 > 0.0f)
+            ? std::clamp(static_cast<double>(raw8), 0.0, 1.0)
+            : 0.0;
+        reach *= p8;
+        emit += reach;
+        // Draft cost for K=8 is already sunk in Stage A; price only incremental verify cost M=8 -> M=9.
+        const double raw_dt = std::max(0.25, cost_v2.primary_ms(8, plant_t_ms) - cost_v2.primary_ms(7, plant_t_ms));
+        const double d_sunk = std::min(TreeCostV2Config::kDefaultK8DraftMs, std::max(0.0, raw_dt - 0.25));
+        const double t8_eff = cost_v2.m9_verify_step_ms(m9_sharded, kv_ms, plant_t_ms);
+        const double t_inc_sunk = best_t + d_sunk;
+        const double dv_inc = std::max(0.25, t8_eff - t_inc_sunk);
+        const double lambda_inc = best_emit / t_inc_sunk;
+        const double delta_emit = emit - best_emit;
+        const double margin = (m9_tested || cost_v2.k8_unlocked)
+            ? 0.0
+            : C1AdaptiveDepthState::kUntestedOptionMarginTokens;
+        if (delta_emit - lambda_inc * dv_inc > margin) {
+            best_k = 8;
         }
     }
     return best_k;
 }
 
-// Stage B (T>0): Compare independent linear K=8 (M=9, F=0) candidate against the
-// best M<=8 forked/linear routing tree plan. Returns true iff linear K=8 strictly wins
-// (by >= 5% when M=9 is untested, or strictly > when tested or unlocked).
+// Stage B (T>0 & greedy OPT_TREE): Compare independent linear K=8 (M=9, F=0) candidate against the
+// best M<=8 forked/linear routing tree plan using Stage B incremental verify-only pricing (sunk
+// draft cost, M9 mHC sharding saving, conservative marginal token cushion when untested/locked).
 inline bool should_choose_linear_k8(
     const double* p1,
     int k_avail,
@@ -654,7 +743,8 @@ inline bool should_choose_linear_k8(
     const double* plant_t_ms = nullptr,
     bool m9_tested = false,
     double* out_k8_emit = nullptr,
-    double* out_k8_ms = nullptr
+    double* out_k8_ms = nullptr,
+    bool m9_sharded = false
 ) noexcept {
     if (!p1 || k_avail < 8) return false;
     if (!std::isfinite(incumbent_emit) || !std::isfinite(incumbent_ms) || incumbent_ms <= 0.0) {
@@ -668,13 +758,22 @@ inline bool should_choose_linear_k8(
         emit += reach;
     }
     const double kv_ms = (std::isfinite(kv_delta_ms) && kv_delta_ms > 0.0) ? kv_delta_ms : 0.0;
-    const double t8 = std::max(1.0, cost_v2.primary_ms(8, plant_t_ms) + kv_ms);
+    const double raw_dt = std::max(0.25, cost_v2.primary_ms(8, plant_t_ms) - cost_v2.primary_ms(7, plant_t_ms));
+    const double d_sunk = std::min(TreeCostV2Config::kDefaultK8DraftMs, std::max(0.0, raw_dt - 0.25));
+    const double t8_eff = cost_v2.m9_verify_step_ms(m9_sharded, kv_ms, plant_t_ms);
     if (out_k8_emit) *out_k8_emit = emit;
-    if (out_k8_ms) *out_k8_ms = t8;
-    const double r_inc = incumbent_emit / incumbent_ms;
-    const double r_k8  = emit / t8;
-    const double mult  = (m9_tested || cost_v2.k8_unlocked) ? 1.0 : C1AdaptiveDepthState::kPromotionMargin;
-    return r_k8 > r_inc * mult;
+    if (out_k8_ms) *out_k8_ms = t8_eff;
+    const double t_inc_sunk = incumbent_ms + d_sunk;
+    const double dv_inc = t8_eff - t_inc_sunk;
+    const double lambda_inc = incumbent_emit / t_inc_sunk;
+    const double delta_emit = emit - incumbent_emit;
+    const double margin = (m9_tested || cost_v2.k8_unlocked)
+        ? 0.0
+        : C1AdaptiveDepthState::kUntestedOptionMarginTokens;
+    if (dv_inc <= 0.0) {
+        return delta_emit > margin;
+    }
+    return (delta_emit - lambda_inc * dv_inc) > margin;
 }
 
 // Diagnostic-only C=1 speculation telemetry (active ONLY when DS41_C1_SPEC_STATS=1).

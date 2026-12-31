@@ -1,12 +1,15 @@
 // DS41_IDX_SPLIT host checks: the planner finds the cheapest cut whose parts fit the exchange
-// (against every contiguous cut), the ranks agree on one cover of the rows, and each
-// rank's row groups are groups of the full batch.
+// (against every contiguous cut), the ranks agree on one cover of the rows, each rank's row
+// groups are groups of the full batch, slot IDs 0..127 (DS41_MAX_SLOTS=128) and non-adjacent
+// split-slot rejection work cleanly, and StartupAgreement rejects mismatched settings.
 #include "ds41_decode_graph.hpp"
+#include "ds41_startup_agree.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <random>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -119,11 +122,14 @@ void check(Batch& b, const char* what) {
 
 int main() {
     unsetenv("DS41_IDX_SPLIT");
-    CHECK(!idx_split_enabled(), "default on");
+    CHECK(idx_split_enabled(4) && idx_split_enabled(3) && idx_split_enabled(), "default on W in {3, 4}");
+    CHECK(!idx_split_enabled(1) && !idx_split_enabled(2), "default off W<=2");
+    setenv("DS41_IDX_SPLIT", "0", 1);
+    CHECK(!idx_split_enabled(4) && !idx_split_enabled(3), "explicit 0 disables on W in {3, 4}");
     setenv("DS41_IDX_SPLIT", "10", 1);
-    CHECK(!idx_split_enabled(), "invalid setting");
+    CHECK(!idx_split_enabled(4) && !idx_split_enabled(3), "invalid setting");
     setenv("DS41_IDX_SPLIT", "1", 1);
-    CHECK(idx_split_enabled(), "cannot enable");
+    CHECK(idx_split_enabled(4) && idx_split_enabled(3) && idx_split_enabled(2), "explicit 1 enables");
     unsetenv("DS41_IDX_SPLIT");
     DecodeGraphKey base{}, split{};
     split.longctx_flags = IdxSplit::graph_bit;
@@ -160,6 +166,97 @@ int main() {
         std::printf("test_idx_split_host: %d failures\n", failures);
         return 1;
     }
-    std::printf("test_idx_split_host: %d orders and %d random batches OK\n", orders, cases);
+
+    // Two-rank cut-movement check (M=23, 11+12 vs 12+11 -> bounds[1] moves 11 <-> 12).
+    {
+        int32_t s23[23]{}, p23[23]{};
+        int cuts[2] = {-1, -1};
+        for (int layout : {0, 1}) {
+            const int split_at = layout ? 12 : 11;
+            for (int i = 0; i < 23; ++i) {
+                s23[i] = i < split_at ? 100 : 127; // exercise high slot IDs (DS41_MAX_SLOTS=128)
+                p23[i] = (i < split_at ? 67000 : 85000) + i;
+            }
+            const auto p0 = plan_idx_split(s23, p23, 23, 2, 0);
+            const auto p1 = plan_idx_split(s23, p23, 23, 2, 1);
+            CHECK(p0.active && p1.active, "M=23 TP=2 split must activate");
+            CHECK(p0.bounds[1] == split_at && p1.bounds[1] == split_at,
+                  "M=23 TP=2 cut expected %d got %d/%d", split_at, p0.bounds[1], p1.bounds[1]);
+            cuts[layout] = p0.bounds[1];
+        }
+        CHECK(cuts[0] != cuts[1], "M=23 TP=2 cut must move across layouts (%d vs %d)", cuts[0], cuts[1]);
+    }
+
+    // High slot IDs (64..127 for DS41_MAX_SLOTS=128) and non-adjacent duplicate slot refusal.
+    {
+        int32_t s_hi[16]{}, p_hi[16]{};
+        for (int i = 0; i < 16; ++i) {
+            s_hi[i] = 124 + (i / 4); // slots 124, 125, 126, 127
+            p_hi[i] = 90000 + i;
+        }
+        for (int r = 0; r < 4; ++r) {
+            const auto p = plan_idx_split(s_hi, p_hi, 16, 4, r);
+            CHECK(p.active && p.bounds[r] == r * 4 && p.bounds[r + 1] == (r + 1) * 4,
+                  "high slot IDs 124..127 split cleanly on rank %d", r);
+        }
+        // Non-adjacent rows of slot 124 must be refused so two ranks never duplicate its history search.
+        s_hi[12] = 124; s_hi[13] = 124; s_hi[14] = 124; s_hi[15] = 124;
+        CHECK(!plan_idx_split(s_hi, p_hi, 16, 4, 0).active,
+              "non-adjacent runs of the same slot must be refused");
+    }
+
+    // StartupAgreement mismatch rejection: ranks started with different DS41_IDX_SPLIT settings
+    // or readiness outcomes must be rejected at cluster startup, while default-off adds 0 bits.
+    {
+        CHECK(idx_split_startup_flags(false, false) == 0ULL,
+              "default-off DS41_IDX_SPLIT adds zero bits to StartupAgreement");
+        const uint64_t f_off   = idx_split_startup_flags(false, false);
+        const uint64_t f_req   = idx_split_startup_flags(true,  false);
+        const uint64_t f_ready = idx_split_startup_flags(true,  true);
+        CHECK(f_req != f_off && f_ready != f_off && f_ready != f_req,
+              "startup flags distinguish off, requested-not-ready, and ready");
+
+        const auto make_agree = [](uint32_t world, uint64_t flags_bits) {
+            ds41::StartupAgreement a{};
+            a.abi_version        = 1u;
+            a.world_size         = world;
+            a.max_slots          = 128u;
+            a.max_graph_m        = 64u;
+            a.max_model_len      = 1048576u;
+            a.kv_pool_tokens     = 20971520u;
+            a.flags              = ds41::STARTUP_FLAG_BATCH_INVARIANT | ds41::STARTUP_FLAG_EMBED_REPLICATED;
+            a.engram_meta_digest = 1u;
+            a.pack_digest_u64    = 2u;
+            a.engram_digest_u64  = 3u;
+            a.binary_digest_u64  = 0x50465732454E5637ULL ^ flags_bits;
+            return a;
+        };
+        std::string err;
+        for (uint32_t w : {2u, 3u, 4u}) {
+            ds41::StartupAgreement all_on[4]{};
+            for (uint32_t r = 0; r < w; ++r) all_on[r] = make_agree(w, f_ready);
+            CHECK(ds41::verify_cluster_agreement(all_on, static_cast<int>(w), &err),
+                  "all %u ranks with DS41_IDX_SPLIT=1 ready must agree (%s)", w, err.c_str());
+
+            ds41::StartupAgreement mixed_off[4]{};
+            for (uint32_t r = 0; r < w; ++r) mixed_off[r] = make_agree(w, r == 1 ? f_off : f_ready);
+            CHECK(!ds41::verify_cluster_agreement(mixed_off, static_cast<int>(w), &err) &&
+                      err.find("binary_digest") != std::string::npos,
+                  "rank with DS41_IDX_SPLIT=0 vs peers with =1 must be rejected (w=%u)", w);
+
+            ds41::StartupAgreement mixed_ready[4]{};
+            for (uint32_t r = 0; r < w; ++r) mixed_ready[r] = make_agree(w, r == 0 ? f_req : f_ready);
+            CHECK(!ds41::verify_cluster_agreement(mixed_ready, static_cast<int>(w), &err) &&
+                      err.find("binary_digest") != std::string::npos,
+                  "rank with DS41_IDX_SPLIT requested-but-not-ready must be rejected (w=%u)", w);
+        }
+    }
+
+    if (failures) {
+        std::printf("test_idx_split_host: %d failures\n", failures);
+        return 1;
+    }
+    std::printf("test_idx_split_host: %d orders, %d random batches, M=23 TP=2 cut move, slots 124..127, split-slot guard, and StartupAgreement OK\n",
+                orders, cases);
     return 0;
 }
