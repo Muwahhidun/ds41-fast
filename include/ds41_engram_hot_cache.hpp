@@ -730,6 +730,37 @@ public:
         return total;
     }
 
+    // Diagnostic/test helper: inspect per-shard hash bucket distribution across mod-8 classes.
+    struct ShardBucketStatsForTest {
+        size_t                 bucket_count     = 0u;
+        size_t                 occupied_buckets = 0u;
+        size_t                 max_chain        = 0u;
+        std::array<size_t, 8u> occupied_by_mod8{};
+        std::array<size_t, 8u> entries_by_mod8{};
+    };
+
+    ShardBucketStatsForTest shard_bucket_stats_for_test(size_t shard_idx) const noexcept {
+        ShardBucketStatsForTest out{};
+        if (shard_idx >= num_shards_) return out;
+        const Shard& sh = shards_[shard_idx];
+        std::lock_guard<std::mutex> lk(sh.mu);
+        out.bucket_count = sh.buckets.size();
+        for (size_t b = 0u; b < sh.buckets.size(); ++b) {
+            uint32_t cur = sh.buckets[b];
+            if (cur == kInvalidIdx) continue;
+            ++out.occupied_buckets;
+            ++out.occupied_by_mod8[b & 7u];
+            size_t chain = 0u;
+            while (cur != kInvalidIdx) {
+                ++chain;
+                cur = sh.nodes[cur].hash_next;
+            }
+            out.entries_by_mod8[b & 7u] += chain;
+            if (chain > out.max_chain) out.max_chain = chain;
+        }
+        return out;
+    }
+
     // Diagnostic/test helper: flip a bit in a cached payload to verify integrity rejection.
     bool inject_bitflip_for_test(const EngramKey& key, size_t byte_offset = 0u, uint8_t xor_mask = 0x01u) noexcept {
         Shard& sh = shards_[shard_index_for(key)];
@@ -902,9 +933,15 @@ private:
         sh.free_head = kInvalidIdx;
     }
 
+    static size_t bucket_index_for(const Shard& sh, const EngramKey& key) noexcept {
+        // Low 3 hash bits select the intra-layer shard (0..7) in shard_index_for();
+        // shift them out so all 8/8 mod-8 bucket classes populate uniformly.
+        return static_cast<size_t>(hash_engram_key(key) >> 3u) & (sh.buckets.size() - 1u);
+    }
+
     static uint32_t find_index_shard_locked(const Shard& sh, const EngramKey& key) noexcept {
         if (sh.buckets.empty() || sh.size == 0u) return kInvalidIdx;
-        const size_t b = static_cast<size_t>(hash_engram_key(key)) & (sh.buckets.size() - 1u);
+        const size_t b = bucket_index_for(sh, key);
         uint32_t cur = sh.buckets[b];
         while (cur != kInvalidIdx) {
             if (sh.nodes[cur].key == key) return cur;
@@ -916,7 +953,7 @@ private:
     static void prefetch_bucket_shard_locked(const Shard& sh, const EngramKey& key) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
         if (!sh.buckets.empty()) {
-            const size_t b = static_cast<size_t>(hash_engram_key(key)) & (sh.buckets.size() - 1u);
+            const size_t b = bucket_index_for(sh, key);
             __builtin_prefetch(&sh.buckets[b], 0, 1);
         }
 #else
@@ -926,13 +963,13 @@ private:
     }
 
     static void hash_insert_shard_locked(Shard& sh, uint32_t idx) noexcept {
-        const size_t b = static_cast<size_t>(hash_engram_key(sh.nodes[idx].key)) & (sh.buckets.size() - 1u);
+        const size_t b = bucket_index_for(sh, sh.nodes[idx].key);
         sh.nodes[idx].hash_next = sh.buckets[b];
         sh.buckets[b] = idx;
     }
 
     static void hash_remove_shard_locked(Shard& sh, uint32_t idx) noexcept {
-        const size_t b = static_cast<size_t>(hash_engram_key(sh.nodes[idx].key)) & (sh.buckets.size() - 1u);
+        const size_t b = bucket_index_for(sh, sh.nodes[idx].key);
         uint32_t cur  = sh.buckets[b];
         uint32_t prev = kInvalidIdx;
         while (cur != kInvalidIdx) {

@@ -1467,6 +1467,69 @@ void test_pressure_trim_beside_lookups_and_commits() {
                 static_cast<unsigned long long>(hits.load()));
 }
 
+static void test_tier2_lru_bucket_uniformity() {
+    SessionEngramReplayCache t2;
+    // Budget 16 MiB -> ~50K slots across 16 shards (~3.1K slots/shard, 4096 buckets/shard).
+    CHECK(t2.init(kPhysicalRowBytes, 16ULL * 1024ULL * 1024ULL, /*verify_integrity=*/true),
+          "init 16-shard Tier-2 LRU cache");
+    CHECK(t2.num_shards() == SessionEngramReplayCache::kMaxShards,
+          "Tier-2 LRU cache uses all 16 shards");
+
+    std::vector<uint8_t> row(kPhysicalRowBytes);
+    std::vector<uint8_t> got(kPhysicalRowBytes);
+    constexpr size_t kKeysPerLayer = 12000u;
+    for (uint16_t layer : {uint16_t{1u}, uint16_t{14u}}) {
+        for (size_t i = 0u; i < kKeysPerLayer; ++i) {
+            const EngramKey k{layer, static_cast<uint16_t>(i % 24u), 1u, static_cast<uint64_t>(i + 1u)};
+            fill_deterministic_row(static_cast<uint64_t>(layer) * 1000000ULL + i, row.data(), row.size());
+            CHECK(t2.insert(k, row.data(), row.size()), "insert into Tier-2 LRU");
+        }
+    }
+    CHECK(t2.size() == 2u * kKeysPerLayer, "all 24,000 keys retained without eviction");
+
+    // Verify every shard populates ALL 8/8 mod-8 bucket classes uniformly (no low-3-bit aliasing).
+    size_t worst_chain = 0u;
+    for (size_t s = 0u; s < t2.num_shards(); ++s) {
+        const auto st = t2.shard_bucket_stats_for_test(s);
+        CHECK(st.bucket_count >= 16u && (st.bucket_count & (st.bucket_count - 1u)) == 0u,
+              "shard bucket count is pow2 >= 16");
+        size_t shard_entries = 0u;
+        for (size_t r = 0u; r < 8u; ++r) shard_entries += st.entries_by_mod8[r];
+        CHECK(shard_entries >= 1000u, "each shard populated (~1500 entries expected)");
+        const double expected_per_class = static_cast<double>(shard_entries) / 8.0;
+        for (size_t r = 0u; r < 8u; ++r) {
+            CHECK(st.occupied_by_mod8[r] > 0u,
+                  "all 8/8 mod-8 bucket classes must be non-empty in every shard");
+            const double ratio = static_cast<double>(st.entries_by_mod8[r]) / expected_per_class;
+            CHECK(ratio >= 0.65 && ratio <= 1.35,
+                  "entries per mod-8 bucket class must be uniform across all 8 classes");
+        }
+        if (st.max_chain > worst_chain) worst_chain = st.max_chain;
+    }
+    CHECK(worst_chain <= 12u, "uniform bucket hashing keeps worst chain short");
+
+    // Verify exact lookup across all inserted keys and clean eviction under overload.
+    for (uint16_t layer : {uint16_t{1u}, uint16_t{14u}}) {
+        for (size_t i = 0u; i < 256u; ++i) {
+            const EngramKey k{layer, static_cast<uint16_t>(i % 24u), 1u, static_cast<uint64_t>(i + 1u)};
+            fill_deterministic_row(static_cast<uint64_t>(layer) * 1000000ULL + i, row.data(), row.size());
+            bool corrupted = false;
+            CHECK(t2.lookup(k, got.data(), got.size(), &corrupted) && !corrupted && got == row,
+                  "Tier-2 LRU lookup bit-exact after hash >> 3 bucket fix");
+        }
+    }
+    // Force evictions to exercise hash_remove_shard_locked on shifted buckets.
+    const size_t overload = t2.capacity() + 4096u;
+    for (size_t i = 0u; i < overload; ++i) {
+        const EngramKey k{1u, 0u, 2u, static_cast<uint64_t>(i + 1u)};
+        fill_deterministic_row(0xBEEF0000ULL + i, row.data(), row.size());
+        CHECK(t2.insert(k, row.data(), row.size()), "overload insert");
+    }
+    CHECK(t2.eviction_count() > 0u, "overload triggered LRU evictions");
+    std::printf("[PASS] test_tier2_lru_bucket_uniformity (16 shards x 8/8 mod-8 classes uniform, max_chain=%zu, evictions=%llu)\n",
+                worst_chain, static_cast<unsigned long long>(t2.eviction_count()));
+}
+
 } // namespace
 
 int main() {
@@ -1484,6 +1547,7 @@ int main() {
     test_pressure_trim_env_and_geometry();
     test_pressure_trim_payload_and_cut_semantics();
     test_pressure_trim_beside_lookups_and_commits();
+    test_tier2_lru_bucket_uniformity();
 
     if (g_failures == 0) {
         std::printf("ALL ENGRAM HOT CACHE TESTS PASSED (0 failures)\n");
