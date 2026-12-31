@@ -44,7 +44,7 @@ def panel(i):
 
     width, height = 1722, 966
     header = struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0)
-    pixels = (b"\0" + bytes((220 + i, 7, 21)) * width) * height
+    pixels = (b"\0" + bytes((220 + i % 36, 7 + i // 36, 21)) * width) * height
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
            + chunk(b"IDAT", zlib.compress(pixels, 1)) + chunk(b"IEND", b""))
     url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
