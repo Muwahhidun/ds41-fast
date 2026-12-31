@@ -2925,6 +2925,13 @@ $(BUILD)/test_indexer_select_gpu: tests/test_indexer_select_gpu.cu include/ds41_
 test-indexer-select-gpu: $(BUILD)/test_indexer_select_gpu
 	./$<
 
+.PHONY: test-mhc-first-gpu
+$(BUILD)/test_mhc_first_gpu: tests/test_mhc_first_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-mhc-first-gpu: $(BUILD)/test_mhc_first_gpu
+	./$<
+
 .PHONY: test-mhc-side-stream-gpu
 $(BUILD)/test_prefill_slice_gpu: tests/test_prefill_slice_gpu.cu include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
