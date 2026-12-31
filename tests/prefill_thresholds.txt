@@ -166,7 +166,7 @@
 1 28b_prefill_paired_32k.cuh: mb.m_sp >= 16
 1 29_decode_forward.cuh: M < env_sp_min_m()
 1 29_decode_forward.cuh: M <= 1024
-4 29_decode_forward.cuh: M <= 128
+5 29_decode_forward.cuh: M <= 128
 1 29_decode_forward.cuh: M <= 4608
 1 29_decode_forward.cuh: M <= 8192
 1 29_decode_forward.cuh: M <= active_graph_max_m_
