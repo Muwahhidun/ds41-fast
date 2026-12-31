@@ -17,7 +17,7 @@
 - **MiaAI-Lab, two Sparks** ([`2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks), Apache-2.0): sparse-index skipping, lockless RDMA verbs, L2 cache hints, NVMe keepalive, idle vision unloading and operational guardrails. Thanks to `@hackenschere`, `@krunkosaurus`, `@hecisaza`, `@making`, `@JesstLe`, `@ldenaeyer`, `@NguyenPhan2810`, `@nuk3s`, `@lxman` and Michael Jordan.
 - **`bertholomus`** ([`TensorFold`](https://github.com/bertholomus/TensorFold)) and **`sudoingX`** ([`dgx-spark-deepseek-v41`](https://github.com/sudoingX/dgx-spark-deepseek-v41)): the paced one-block prefetch that MiaAI-Lab's prefetch builds on.
 - **Christopher Owen** (`@christopherowen`; [`spark-ds41f`](https://github.com/christopherowen/spark-ds41f), [`dgx-spark-networking`](https://github.com/christopherowen/dgx-spark-networking), [`dgx-spark-memory-saver`](https://github.com/christopherowen/dgx-spark-memory-saver), [`spark-ds41f-rattle`](https://github.com/christopherowen/spark-ds41f-rattle), Apache-2.0):
-  - Contributed the switchless ring transport (PR #6), a shared-expert parity fix (PR #7), the three-node ring (PR #49) and dozens of detailed bug reports.
+  - Contributed the switchless ring transport (PR #6), a shared-expert parity fix (PR #7), the three-node ring (PR #49), the opt-in `DS41_MHC_FIRST` cache (PR #148) and dozens of detailed bug reports.
   - The use of GB10 display memory for weights is adapted from `spark-ds41f` (Apache-2.0).
   - Inspired many one- and two-Spark offload and memory designs, prefill/decode interleaving, RoCE fault attribution and numerical quarantine.
 - **Jason** ([`@jasonchen18616`](https://github.com/jasonchen18616); [`dsgb10`](https://github.com/jasonchen18616/dsgb10), MIT): the Responses API history model, streaming tool calls, image prefix reuse and feature cache, and scheduling of long cold prompts next to active chats.
@@ -32,7 +32,7 @@
 
 ## Contributors & Testers
 
-- **Pull requests:** Martin Monperrus (`@monperrus`, tool markup fix, #62; `/v1/responses` tool namespaces, #100), Julien Malka (`@JulienMalka`, grouped 64K+ decode indexer split, #82; reasoning token usage, #83), Adam Lau (`@we11adam`, cuBLAS version crash, #85), `@trevtravtrev` (WebP images, #86) and `@sntcodes` (streaming-pause and prefix-edit benchmarks, #91, #92; opt-in rank phase timing, #93; per-minute usage log, #94; `prompt_logprobs` token count, #97).
+- **Pull requests:** Martin Monperrus (`@monperrus`, tool markup fix, #62; `/v1/responses` tool namespaces, #100), Julien Malka (`@JulienMalka`, grouped 64K+ decode indexer split, #82; reasoning token usage, #83), Adam Lau (`@we11adam`, cuBLAS version crash, #85), `@trevtravtrev` (WebP images, #86), `@sntcodes` (streaming-pause and prefix-edit benchmarks, #91, #92; opt-in rank phase timing, #93; per-minute usage log, #94; `prompt_logprobs` token count, #97; GCC 13 host-test fix, `/metrics` prompt-scoring gauges and benchmark tooling, #135–#140), `@l1m3syc` (TP=2 automatic expert-sizing headroom, #142), `@Muwahhidun` (opt-in waitlist under temporary KV pressure, #147) and Scott Jordan (`@SpaceshipCreative`, switched TP=4 dual-rail RoCE verification docs, #151).
 - **Reports, requests and testing:** `@wyiky` (#51), `@seth586` (#54), `@pedrib` (#59), `@zhengzhanpeng` (#61) and `@FedotCompot` (#63), `@Muwahhidun` (#78, #79, #80, #127), `@trevtravtrev` (#77, #84, #87) and `@analyserxyz` (#125).
 
 ## Research & Data

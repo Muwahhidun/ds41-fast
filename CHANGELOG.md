@@ -7,10 +7,11 @@ Maintenance and speed-fix release for v0.22.0: 5.7× faster cached follow-up tur
 **Faster**
 
 - **Two Sparks, cached follow-up turns (`prefix_kept_end`):** enabled prompt-end SWA tail checkpoints on TP=2 (matching TP=1, TP=3 and TP=4). Verified with `DS41_PREFIX_DIGEST=1` across 2K, 16K and 32K prompts: identical repeat TTFT drops from ~1.01&nbsp;s to **0.17–0.18&nbsp;s** (**5.7× faster**), 100% `0-ULP` bit-identical.
-- **Faster single-chat decode after long prompts (16K–128K):** capped long-context neural draft depth to `K<=7` (`M<=8`) and recalibrated the KV-cost floor curve so the tree planner no longer overspends per-step decode latency at high KV occupancy. Verified in four-start alternating ABBA (`0-ULP` identical hashes):
-  - **One Spark:** +4.9% at 32K context.
-  - **Two Sparks:** flat at 12K (45.06/45.13 vs 44.97/44.86&nbsp;tok/s), **+1.6%** at 32K (49.22/49.08 → 50.02/49.85&nbsp;tok/s, −1.8&nbsp;ms/step), **+0.8%** at 96K (51.67/51.63 → 52.22/51.87&nbsp;tok/s, −4.3&nbsp;ms/step).
-  - **Three Sparks:** **+10.2%** after a 128K prompt and **+4.1%** at 23.3K (`T=0`).
+- **Faster single-chat decode after long prompts (16K–128K):** capped long-context neural draft depth to `K<=7` (`M<=8`) and recalibrated the KV-cost floor curve so the tree planner no longer overspends per-step decode latency at high KV occupancy. Verified in four-start alternating ABBA:
+  - **One Spark** (`T=0`, identical hashes): +4.5% warm / +12.9% cold at 32K, +5.3% warm at 128K (−2.0% cold at 128K); +4.9% at 32K in `speedbench longctx`.
+  - **Two Sparks** (`T=0`, identical hashes): flat at 12K (45.06/45.13 vs 44.97/44.86&nbsp;tok/s), **+1.6%** at 32K (49.22/49.08 → 50.02/49.85&nbsp;tok/s, −1.8&nbsp;ms/step), **+0.8%** at 96K (51.67/51.63 → 52.22/51.87&nbsp;tok/s, −4.3&nbsp;ms/step).
+  - **Three Sparks:** at 32K (`T=0`, identical hashes, warm), about **+4%** against the clean baseline start (77.14 → 80.09/79.72&nbsp;tok/s, +3.6%, consistent with +4.1% in an earlier 5-arm check; the second baseline start was an anomalous slow run at 69.65&nbsp;tok/s / 38.95&nbsp;ms/step vs 35.17&nbsp;ms/step on the same text and drafts). After 128K: **+4.4%** on `speedbench longctx` (varying texts: 74.9/77.0 → 79.9/78.7&nbsp;tok/s; +10.2% on an earlier pre-final build), and **−0.7%** on fixed-text `T=0` warm (identical hashes: 74.39/74.07 → 73.63/73.78&nbsp;tok/s, 37.3 → 33.3&nbsp;ms/step with fewer tokens per step).
+  - **Four Sparks:** not measured on v0.22.1 (the `K<=7` cap from 16K and recalibrated curve are active by default on TP=4; long-prompt TP=4 verification is scheduled when four-node cabling is restored).
 
 **Fixed**
 
@@ -18,12 +19,12 @@ Maintenance and speed-fix release for v0.22.0: 5.7× faster cached follow-up tur
 - **Opt-in waitlist under temporary KV pressure** ([#146](https://github.com/knapcio/ds41-fast/issues/146), [PR #147](https://github.com/knapcio/ds41-fast/pull/147) by `@Muwahhidun`): when `DS41_WAITLIST` is enabled and slots are free but KV reservations are temporarily full while other requests are active, incoming requests now wait in the queue instead of returning HTTP 503 immediately.
 - **Engram Tier-2 LRU hash indexing:** shifted hash bits (`hash >> 3`) for shard bucket indexing so all buckets in each shard are utilized instead of collapsing onto 1/8 of buckets.
 - **Immediate CUDA error checks** (Refs [#144](https://github.com/knapcio/ds41-fast/issues/144)): added immediate `check_cuda` checks after indexer prep, scale, and TP=4 merge launches so any device fault is attributed to the exact kernel.
-- **GCC 13 host-test build** ([PR #135](https://github.com/knapcio/ds41-fast/pull/135) by `@christopherowen`): fixed spurious GCC 13 warning in edit-copy allocation hooks.
+- **GCC 13 host-test build** ([PR #135](https://github.com/knapcio/ds41-fast/pull/135) by `@sntcodes`): fixed spurious GCC 13 warning in edit-copy allocation hooks.
 
 **Added**
 
-- **TP=2 automatic expert-sizing headroom** ([PR #142](https://github.com/knapcio/ds41-fast/pull/142) by `@Muwahhidun`): optional per-rank headroom setting for auto expert sizing when serving long prompts and images.
-- **Prompt scoring observability & benchmark tools** ([PR #136](https://github.com/knapcio/ds41-fast/pull/136), [PR #137](https://github.com/knapcio/ds41-fast/pull/137), [PR #138](https://github.com/knapcio/ds41-fast/pull/138), [PR #139](https://github.com/knapcio/ds41-fast/pull/139), [PR #140](https://github.com/knapcio/ds41-fast/pull/140) by `@christopherowen`): active/queued prompt scoring gauges on `/metrics`, cleaner edit/vision/offset benchmark tooling.
+- **TP=2 automatic expert-sizing headroom** ([PR #142](https://github.com/knapcio/ds41-fast/pull/142) by `@l1m3syc`): optional per-rank headroom setting for auto expert sizing when serving long prompts and images.
+- **Prompt scoring observability & benchmark tools** ([PR #136](https://github.com/knapcio/ds41-fast/pull/136), [PR #137](https://github.com/knapcio/ds41-fast/pull/137), [PR #138](https://github.com/knapcio/ds41-fast/pull/138), [PR #139](https://github.com/knapcio/ds41-fast/pull/139), [PR #140](https://github.com/knapcio/ds41-fast/pull/140) by `@sntcodes`): active/queued prompt scoring gauges on `/metrics`, cleaner edit/vision/offset benchmark tooling.
 - **Contributor guidelines & templates:** added `CONTRIBUTING.md`, PR template, and bug report template.
 
 **Upgrade:** stop all Sparks, replace `ds41-serve`, `libds41_fast.so`, and `scripts/` on every node, then start ([steps](docs/running.md#upgrading-to-v0221)). Mixed v0.22.0 and v0.22.1 nodes refuse to start together. Packs and settings stay the same.
