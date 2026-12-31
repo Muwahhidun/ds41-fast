@@ -1645,6 +1645,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                         M_sp_q, kIndexHeads, kHiddenSize, 1.0f, nullptr, stream_, force_prefill_kernels),
                                     "run_attention_sublayer c4 idx_weights_proj", err_out)) return false;
                     ds41::longctx::launch_scale_index_weights(d_iw_, M_sp_q, stream_);
+                    if (!check_cuda(cudaPeekAtLastError(), "launch_scale_index_weights (c4)", err_out)) {
+                        return false;
+                    }
 
                     if (layer_id == kCandidateSourceLayer || (use_longctx && idx_same_slot)) {
                         launch_prefill_mxf4_full_indexer(
@@ -1810,6 +1813,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                         M_sp, kIndexHeads, kHiddenSize, 1.0f, nullptr, stream_, force_prefill_kernels),
                                     "run_attention_sublayer sp idx_weights_proj", err_out)) return false;
                     ds41::longctx::launch_scale_index_weights(d_iw_, M_sp, stream_);
+                    if (!check_cuda(cudaPeekAtLastError(), "launch_scale_index_weights (sp)", err_out)) {
+                        return false;
+                    }
                 }
 
                 const bool is_full_scan_layer = (layer_id <= kCandidateSourceLayer || max_c_len <= ds41::longctx::cand::max_keys);
@@ -2057,6 +2063,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         // 0-ULP Z2B-MXFP8 idx_wq_b+RoPE fused (M_q = 33..64; skips separate RoPE!)
                         ds41::longctx::lctx_pack_iq_bf16_to_mxf4_kernel<<<M_q, 128, 0, stream_>>>(
                             d_iq_, d_iq_packed_, nullptr, M_q);
+                        if (!check_cuda(cudaPeekAtLastError(), "lctx_pack_iq_bf16_to_mxf4_kernel (z2b)", err_out)) {
+                            return false;
+                        }
                     } else {
                         if (!force_prefill_kernels && !sp_active && z2b_bridge_ &&
                             z2b_bridge_->try_launch_idx_wq_b(
@@ -2076,13 +2085,22 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             rt_rope_tail64_bf16_kernel<<<dim3(kIndexHeads, M_q), 32, 0, stream_>>>(
                                 d_iq_, d_pos_q, freqs32, M_q, kIndexHeads, kIndexHeadDim, false);
                         }
+                        if (!check_cuda(cudaPeekAtLastError(), "run_attention_sublayer idx_q_rope", err_out)) {
+                            return false;
+                        }
                         if (use_longctx) {
                             ds41::longctx::lctx_pack_iq_bf16_to_mxf4_kernel<<<M_q, 128, 0, stream_>>>(
                                 d_iq_, d_iq_packed_, nullptr, M_q);
+                            if (!check_cuda(cudaPeekAtLastError(), "lctx_pack_iq_bf16_to_mxf4_kernel (idx_q)", err_out)) {
+                                return false;
+                            }
                         } else {
                             const int iq_blks = M_q * kIndexHeads * (kIndexHeadDim / 32);
                             rt_fp4_quant_dequant_ue8m0_inplace_kernel<<<(iq_blks + 3) / 4, 128, 0, stream_>>>(
                                 d_iq_, M_q * kIndexHeads, kIndexHeadDim);
+                            if (!check_cuda(cudaPeekAtLastError(), "rt_fp4_quant_dequant_ue8m0_inplace_kernel (idx_q)", err_out)) {
+                                return false;
+                            }
                             iq_qdq_done = true;
                         }
                     }
@@ -2105,7 +2123,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                 }
 
-                if (!iw_scaled) ds41::longctx::launch_scale_index_weights(d_iw_, M_q, stream_);
+                if (!iw_scaled) {
+                    ds41::longctx::launch_scale_index_weights(d_iw_, M_q, stream_);
+                    if (!check_cuda(cudaPeekAtLastError(), "launch_scale_index_weights", err_out)) {
+                        return false;
+                    }
+                }
                 bool all_same_slot_q = true;
                 for (int i = 1; i < M_q; ++i) {
                     if (h_slot_q[i] != h_slot_q[0]) { all_same_slot_q = false; break; }
@@ -2188,6 +2211,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                         d_topk_n_q + m0,
                                         d_cand_blk_q + static_cast<size_t>(m0) * kCandidateTopKBlocks,
                                         d_cand_cnt_q + m0, cm, layer_id, ratio, W);
+                                    if (!check_cuda(cudaPeekAtLastError(), "lctx_csa2_tp4_merge_top512_kernel (prefill)", err_out)) {
+                                        return false;
+                                    }
                                 }
                             } else {
                                 launch_prefill_mxf4_full_indexer(
@@ -2235,6 +2261,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     d_tp4_idx_gather_val_, d_tp4_idx_gather_idx_, d_pos_q,
                                     d_topk_q, d_topk_n_q, d_cand_blk_q, d_cand_cnt_q,
                                     M_q, layer_id, ratio, W);
+                                if (!check_cuda(cudaPeekAtLastError(), "lctx_csa2_tp4_merge_top512_kernel (decode)", err_out)) {
+                                    return false;
+                                }
                             } else {
                                 auto launch_rows = [&](int m0, int cm, int qg_eff, const LctxQueryGroups* groups = nullptr) {
                                     ds41::longctx::launch_decode_indexer_mxf4_radix(
