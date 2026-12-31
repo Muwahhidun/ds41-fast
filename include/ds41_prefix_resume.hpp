@@ -434,12 +434,13 @@ private:
 // Version 6: CMD_FORWARD bit 21 (kFwdFlagVisionClass, DS41_PREFIX_XMODAL).
 // Version 7: all-rank CMD_ADOPT_PARKED admission runs a pre-flush boundary vote before run_resume_admission.
 // Version 8: CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass, DS41_PREFIX_MICRO_CONT).
+// Version 9: CMD_ADOPT_PARKED bit 20 (kAdoptFlagGlpDisable, dual-GLP non-GLP resume guard).
 // Ranks that disagree about one of these toggles fail at boot. Each has its own bit:
 //   0x00100000 share, 0x00200000 park,
 //   0x00400000 inflight (DS41_PREFIX_INFLIGHT_SHARE, only with level > 0): a CMD_ADOPT_PARKED resume
 //              may name a live donor slot; the wire format is the same,
 //   0x00800000 micro (DS41_PREFIX_MICRO_CONT).
-inline constexpr uint64_t kResumeProtoVersion = 8;
+inline constexpr uint64_t kResumeProtoVersion = 9;
 inline constexpr uint64_t startup_proto_tag(int32_t level, bool share = false, bool park = false,
                                             bool inflight = false, bool micro = false) noexcept {
     return (level <= 0 && !share && !park && !micro)

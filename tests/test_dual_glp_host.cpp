@@ -694,6 +694,8 @@ static void test_l20_and_kept_resume_glp_guard() {
     namespace pr = ds41::prefix_resume;
 
     // 1. Wire-flag bit disjointness & payload semantics for kAdoptFlagGlpDisable.
+    static_assert(pr::kResumeProtoVersion >= 9ULL,
+                  "kAdoptFlagGlpDisable on CMD_ADOPT_PARKED wire requires kResumeProtoVersion >= 9");
     static_assert((pr::kAdoptFlagGlpDisable & (pr::kAdoptFlagMask | 0xFFu)) == 0u,
                   "kAdoptFlagGlpDisable must not collide with adopt kind or ckpt_id bits");
     REQUIRE(!pr::adopt_has_payload(pr::kAdoptFlagGlpDisable));
