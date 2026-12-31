@@ -200,6 +200,7 @@ uint64_t Ds41Tp4Runtime::prefill_transport_hw_digest() const noexcept {
     if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr) flags |= 1ULL << 27;
     // bits 28..29 reserved
     if (res16_adapter_.valid() && !res16_adapter_.is_global_identity_noop()) flags |= 1ULL << 30;
+    if (d_first_mhc_ != nullptr) flags |= 1ULL << 31;
     h = mix(h, flags);
     // Both halves of KV search require Wide loads. Compare the effective choice
     // per layer, never addresses. All eligible row counts have the same alignment test.
@@ -2060,6 +2061,35 @@ bool Ds41Tp4Runtime::init(
                         "d_hc_fn_hilo_scratch", err_out)) {
             destroy();
             return false;
+        }
+    }
+
+    // DS41_MHC_FIRST=1: resident text decode only. Offload uses batch-local
+    // offsets and must never index the vocabulary table with those IDs.
+    if (env_flag_with_alias("DS41_MHC_FIRST", nullptr, false) &&
+        batch_invariant_exact_ > 0 && mhc_onthefly_fp32_ && cfg_.start_layer == 0 &&
+        cfg_.end_layer > 0 && weights_->has_layer(0) && !weights_->embed_cache() &&
+        !weights_->nvme_offload_active()) {
+        const auto& ew = weights_->embed_weight();
+        const auto& lw = weights_->layer(0);
+        constexpr auto fp = ds41::pack::DTYPE_F32;
+        constexpr auto bf = ds41::pack::DTYPE_BF16;
+        if (ew.valid() && ew.dtype == bf && ew.rows == kVocabSize &&
+            lw.hc_attn_fn.dtype == fp && lw.hc_attn_scale.dtype == fp &&
+            lw.hc_attn_base.dtype == fp && lw.attn_norm.dtype == bf) {
+            if (!check_cuda(cudaMalloc(&d_first_mhc_, kVocabSize * 24 * sizeof(float)),
+                            "d_first_mhc", err_out) ||
+                !check_cuda(rt_build_first_mhc(
+                    static_cast<const __nv_bfloat16*>(ew.data), kVocabSize, max_M,
+                    static_cast<const float*>(lw.hc_attn_fn.data),
+                    static_cast<const float*>(lw.hc_attn_scale.data),
+                    static_cast<const float*>(lw.hc_attn_base.data),
+                    d_h4_a_, d_pre_mix_a_, d_mhc_rsqrt_, d_mhc_split_scratch_,
+                    d_mhc_arrive_ctr_, d_first_mhc_, stream_), "build first mHC", err_out) ||
+                !check_cuda(cudaStreamSynchronize(stream_), "first mHC sync", err_out)) {
+                destroy();
+                return false;
+            }
         }
     }
 
@@ -5027,6 +5057,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_pre_mix_a_); freep(d_pre_mix_b_);
     freep(d_hc_mixes_); freep(d_hc_post_); freep(d_hc_comb_); freep(d_mhc_rsqrt_);
     freep(d_mhc_rsqrt_b_); freep(d_mhc_split_scratch_); freep(d_mhc_arrive_ctr_);
+    freep(d_first_mhc_);
     freep(d_mhc_sq_part_); freep(d_mhc_inv_rms_); freep(d_mhc_barrier_);
     freep(d_mhc_x_raw_tmp_); freep(d_mhc_sq_h4_8_); freep(d_mhc_sq_x_8_);
     freep(d_pdl_epilogue_scratch_);

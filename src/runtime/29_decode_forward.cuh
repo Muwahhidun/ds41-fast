@@ -79,19 +79,31 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         return ok;
     };
 
+    // Segment boundaries break the previous layer's carry. Only the initial
+    // resident embedding lookup can supply a fresh L0 carry.
+    auto attn_carry = ds41::mhc_behind_ar::MhcLayerCarryState::none();
     if (run_embed_init) {
         topk_phys_resolved_src_ = -1;
         cqsp64_phys_resolved_src_ = -1;
         EmbedSource src{}; // forward_tokens staged the rows if embed.weight is offloaded
         if (!embed_source(d_token_ids_, M, src, err_out)) return false;
-        rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M), 256, 0, stream_>>>(
-            src.ids, src.data, src.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, src.rows,
-            d_comp_topk_n_, d_cand_count_);
+        const dim3 grid((kHiddenSize + 255) / 256, M);
+        if (d_first_mhc_ && seg_start == 0 && M <= 128 && !glp_active() &&
+            src.ids == d_token_ids_ && src.rows == kVocabSize) {
+            rt_embed_mhc_init_kernel<true><<<grid, 256, 0, stream_>>>(
+                src.ids, src.data, src.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, src.rows,
+                d_comp_topk_n_, d_cand_count_, d_first_mhc_, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+            const auto& norm = weights_->layer(0).attn_norm;
+            rt_mhc_pre_mix_rmsnorm_kernel<<<M, 256, 0, stream_>>>(
+                d_h4_a_, d_pre_mix_a_, norm.data, norm.dtype, d_x_norm_, M, kHiddenSize,
+                kRmsNormEps, d_act_fp8_, d_act_scale_);
+            attn_carry = {true, true, true, 0};
+        } else {
+            rt_embed_mhc_init_kernel<<<grid, 256, 0, stream_>>>(
+                src.ids, src.data, src.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, src.rows,
+                d_comp_topk_n_, d_cand_count_);
+        }
     }
-
-    // Note: At L=0->1 and L=13->14, `is_engram_layer(L + 1)` is true so `next_lw` is ALWAYS
-    // nullptr and `attn_carry` is guaranteed `{false, false}` at every segment entry (L0, L1, L14)!
-    ds41::mhc_behind_ar::MhcLayerCarryState attn_carry = ds41::mhc_behind_ar::MhcLayerCarryState::none();
     // DS41_GLP_FUSED: set when Layer L-1 already applied its GLP fold and wrote Layer L's
     // Attention pre-mix/RMSNorm/MXFP8 input (always false when the flag is off or GLP inactive).
     bool glp_fused_prev = false;

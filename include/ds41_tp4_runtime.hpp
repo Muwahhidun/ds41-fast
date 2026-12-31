@@ -5237,6 +5237,7 @@ private:
     float*         d_mhc_rsqrt_ = nullptr; // [max_M] rsqrt(h4_a)
     float*         d_mhc_rsqrt_b_ = nullptr; // [max_M] independent rsqrt(h4_b)
     float*         d_mhc_split_scratch_ = nullptr; // 512 KiB dedicated [128, 24, 40] FP32 split scratch
+    float*         d_first_mhc_ = nullptr; // DS41_MHC_FIRST: resident L0 pre/post/comb by token ID
     uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B cache-line-aligned self-resetting arrive counter
     bool           mhc_onthefly_fp32_ = true; // DS41_MHC_ONTHEFLY_FP32 (default 1)
     bool           mhc_behind_ar_     = true; // DS41_MHC_BEHIND_AR (default 1)
