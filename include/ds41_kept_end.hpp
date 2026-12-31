@@ -56,11 +56,12 @@ namespace ds41::kept_end {
 inline constexpr int32_t  kWindow            = ds41::kSwaWindow;                                // 128
 inline constexpr int32_t  kLayers            = ds41::kNumLayers;                                // 40
 inline constexpr size_t   kRowBytes          = static_cast<size_t>(ds41::kHeadDim) * sizeof(uint16_t); // 1024 B (BF16)
-inline constexpr int32_t  kDefaultDepth      = 512;                                             // W=4: covers [D - 512, D)
+inline constexpr int32_t  kDefaultDepth      = 512;                                             // W in {2, 3, 4}: covers [D - 512, D)
 inline constexpr int32_t  kMaxDepth          = 1024;
-inline constexpr int32_t  kDefaultStrips     = 16;                                              // W=4: 16 x 20 MiB = 320 MiB/rank
-inline constexpr int32_t  kTp1DefaultDepth   = kMaxDepth;                                       // W=1: covers [D - 1024, D)
-inline constexpr int32_t  kTp1DefaultStrips  = 6;                                               // W=1: 6 x 40 MiB = 240 MiB (0 gather)
+inline constexpr int32_t  kDefaultStrips     = 16;                                              // W in {3, 4}: 16 x 20 MiB = 320 MiB/rank
+inline constexpr int32_t  kTp2DefaultStrips  = 8;                                               // W = 2: 8 x 20 MiB = 160 MiB/rank (+ 5 MiB gather = 165 MiB)
+inline constexpr int32_t  kTp1DefaultDepth   = kMaxDepth;                                       // W = 1: covers [D - 1024, D)
+inline constexpr int32_t  kTp1DefaultStrips  = 6;                                               // W = 1: 6 x 40 MiB = 240 MiB (0 gather)
 inline constexpr int32_t  kMaxStrips         = 32;
 inline constexpr int32_t  kAllGatherLayers   = 10;                                              // fallback: 4 rounds x 10 layers
 inline constexpr size_t   kGatherBytes       = static_cast<size_t>(kWindow) * kLayers * kRowBytes; // 5 MiB
@@ -79,7 +80,8 @@ inline constexpr int32_t default_depth_for_world(int world) noexcept {
     return world == 1 ? kTp1DefaultDepth : kDefaultDepth;
 }
 inline constexpr int32_t default_strips_for_world(int world) noexcept {
-    return world == 1 ? kTp1DefaultStrips : kDefaultStrips;
+    return world == 1 ? kTp1DefaultStrips
+                      : (world == 2 ? kTp2DefaultStrips : kDefaultStrips);
 }
 
 inline constexpr size_t strip_bytes(int32_t depth) noexcept {

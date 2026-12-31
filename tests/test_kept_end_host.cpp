@@ -56,46 +56,53 @@ uint16_t oracle_bf16(int32_t layer, int32_t pos, int32_t dim) {
 }
 
 void test_policy_and_headroom() {
-    // Enabled on TP1 (W=1) and resident multi-rank clusters (W in {3, 4}); zero impact on TP2.
+    // Enabled across all supported topologies (W in {1, 2, 3, 4}).
     assert(ds41::tp::tp_feature_policy(4).prefix_kept_end);
     assert(ds41::tp::tp_feature_policy(3).prefix_kept_end);
-    assert(!ds41::tp::tp_feature_policy(2).prefix_kept_end);
+    assert(ds41::tp::tp_feature_policy(2).prefix_kept_end);
     assert(ds41::tp::tp_feature_policy(1).prefix_kept_end);
     assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(4)) == 0);
     assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(2)) == 6);
 
-    // Exact bounded memory accounting (TP4: 16 x 20 MiB + 5 MiB gather = 325 MiB;
-    // TP1: 6 x 40 MiB + 0 gather = 240 MiB).
+    // Exact bounded memory accounting (TP3/TP4: 16 x 20 MiB + 5 MiB gather = 325 MiB;
+    // TP2: 8 x 20 MiB + 5 MiB gather = 165 MiB; TP1: 6 x 40 MiB + 0 gather = 240 MiB).
     assert(ke::default_depth_for_world(4) == 512 && ke::default_strips_for_world(4) == 16);
+    assert(ke::default_depth_for_world(3) == 512 && ke::default_strips_for_world(3) == 16);
+    assert(ke::default_depth_for_world(2) == 512 && ke::default_strips_for_world(2) == 8);
     assert(ke::default_depth_for_world(1) == 1024 && ke::default_strips_for_world(1) == 6);
     assert(ke::kRowBytes == 1024u);
     assert(ke::strip_bytes(512) == 20u * 1024u * 1024u);
     assert(ke::strip_bytes(1024) == 40u * 1024u * 1024u);
     assert(ke::pool_bytes(512, 16) == 320u * 1024u * 1024u);
+    assert(ke::pool_bytes(512, 8) == 160u * 1024u * 1024u);
     assert(ke::pool_bytes(1024, 6) == 240u * 1024u * 1024u);
     assert(ke::kGatherBytes == 5u * 1024u * 1024u);
     assert(ke::total_reserve_bytes(512, 16) == 325u * 1024u * 1024u);
+    assert(ke::total_reserve_bytes(512, 8, /*uses_rdma=*/true) == 165u * 1024u * 1024u);
     assert(ke::total_reserve_bytes(1024, 6, /*uses_rdma=*/false) == 240u * 1024u * 1024u);
 
     // Headroom check boundary: need pool (+ 5 MiB gather when uses_rdma) + min_free + 512 MiB margin.
     assert(ke::has_headroom_for(23000u, 2048u, 512, 16));
     assert(ke::has_headroom_for(325u + 1024u + 512u, 1024u, 512, 16));
     assert(!ke::has_headroom_for(325u + 1024u + 511u, 1024u, 512, 16));
+    assert(ke::has_headroom_for(165u + 2048u + 512u, 2048u, 512, 8, /*uses_rdma=*/true));
+    assert(!ke::has_headroom_for(165u + 2048u + 511u, 2048u, 512, 8, /*uses_rdma=*/true));
     assert(ke::has_headroom_for(240u + 3584u + 512u, 3584u, 1024, 6, /*uses_rdma=*/false));
     assert(!ke::has_headroom_for(240u + 3584u + 511u, 3584u, 1024, 6, /*uses_rdma=*/false));
     assert(!ke::has_headroom_for(500u, 0u, 512, 16));
     assert(!ke::has_headroom_for(23000u, 0u, 0, 16));
     assert(!ke::has_headroom_for(23000u, 0u, 512, 0));
 
-    // Startup agreement tags distinguish disabled, depth, and strip count.
+    // Startup agreement tags distinguish disabled, depth, and strip count across W in {1,2,3,4}.
     assert(ke::startup_tag(false, 512, 16) == 0ULL);
     assert(ke::startup_tag(true, 0, 16) == 0ULL);
     assert(ke::startup_tag(true, 512, 0) == 0ULL);
     const uint64_t t_def = ke::startup_tag(true, 512, 16);
+    const uint64_t t_tp2 = ke::startup_tag(true, 512, 8);
     const uint64_t t_tp1 = ke::startup_tag(true, 1024, 6);
-    assert(t_def != 0ULL && t_tp1 != 0ULL && t_def != t_tp1);
+    assert(t_def != 0ULL && t_tp2 != 0ULL && t_tp1 != 0ULL);
+    assert(t_def != t_tp2 && t_def != t_tp1 && t_tp2 != t_tp1);
     assert(t_def != ke::startup_tag(true, 256, 16));
-    assert(t_def != ke::startup_tag(true, 512, 8));
 }
 
 void test_strip_of_edge_lengths() {
@@ -774,6 +781,131 @@ int main() {
     test_four_rank_lockstep_and_fault_vote();
     test_cluster_readiness_mixed_headroom();
     test_tp1_64k_local_restore_and_1024_depth();
+    // TP2 (W=2): 32K sharded layer-major & 16K ping-pong strip capture, zero-replay planning,
+    // 2-rank bit-exact ring restore (broadcast + allgather), and 8-strip LRU lockstep across 16 slots.
+    {
+        const auto th_tp2 = pr::with_class_min({640, 4096, 4096}, pr::kDefaultClassMinRows);
+        assert(ke::any_borders(th_tp2));
+        assert(pr::micro_cont_ranks_ok(/*world=*/2, /*sp_prefill=*/true,
+                                       pr::micro_cont_tail_ok(/*world=*/2, /*cyclic_on=*/false, /*asked=*/false)));
+
+        // 32K TP2 Layer-Major final 16K sharded chunk (owner = rank 1, full 512-row depth).
+        const int32_t D = 32768;
+        const l20::ChunkShape sh32k{16384, 16384, 0, true};
+        const auto strip = ke::strip_of(sh32k, D, /*world=*/2, ke::default_depth_for_world(2), 0);
+        assert(strip.owner == 1 && strip.rows() == 512 && strip.lo == D - 128 - 512 && strip.hi == D - 128);
+        assert(strip.serves(D - 22) && strip.serves(D - 512));
+
+        // 16K TP2 ping-pong and 2K TP2 SP chunks also yield full 512-row strips owned by rank 1.
+        const auto s16k = ke::strip_of({0, 8192, 8192, true}, 16384, /*world=*/2, ke::default_depth_for_world(2), 0);
+        assert(s16k.owner == 1 && s16k.rows() == 512);
+        const auto s2k = ke::strip_of({0, 2048, 0, true}, 2048, /*world=*/2, ke::default_depth_for_world(2), 0);
+        assert(s2k.owner == 1 && s2k.rows() == 512);
+
+        // Warm 32K replay diverging 22 tokens before prompt end hits zero-replay kept_end micro-continuation.
+        const auto pv32k = full_prov(D);
+        const auto pl = ke::plan(strip, /*lcp=*/D - 22, /*prompt_len=*/D + 22, /*chunk=*/16384, pv32k, th_tp2);
+        assert(pl.found && pl.c == D - 22 && pl.gate.micro && pl.gate.force_prefill_class);
+
+        // 2-rank lockstep capture, 0-ULP ring restore (both broadcast and 2-rank allgather), and 8-strip LRU across 16 slots.
+        std::array<std::vector<uint8_t>, 2> pools;
+        std::array<ke::Store, 2> ranks;
+        const size_t pool_sz = static_cast<size_t>(ke::pool_bytes(ke::default_depth_for_world(2), ke::default_strips_for_world(2)));
+        for (int r = 0; r < 2; ++r) {
+            pools[static_cast<size_t>(r)].assign(pool_sz, 0xCCu);
+            ranks[static_cast<size_t>(r)].init(pools[static_cast<size_t>(r)].data(),
+                                               ke::default_depth_for_world(2), ke::default_strips_for_world(2), r);
+        }
+        std::array<uint64_t, 2> ids{};
+        for (int r = 0; r < 2; ++r) ids[static_cast<size_t>(r)] = ranks[static_cast<size_t>(r)].begin(strip, /*slot=*/3, /*epoch=*/5u);
+        assert(ids[0] != 0u && ids[0] == ids[1]);
+        for (int32_t L = 0; L < ke::kLayers; ++L) {
+            const int32_t first = (L < 20) ? sh32k.start : std::max(sh32k.start, D - ke::layer_rows(L));
+            const int32_t m = D - first;
+            for (int r = 0; r < 2; ++r) {
+                uint8_t* dst = nullptr;
+                uint8_t* zero_dst = nullptr;
+                int32_t zero_rows = 0;
+                const auto rng = ranks[static_cast<size_t>(r)].tap(ids[static_cast<size_t>(r)], L, 3, first, m,
+                                                                   &dst, &zero_dst, &zero_rows);
+                if (r == strip.owner) {
+                    if (zero_rows > 0) std::memset(zero_dst, 0, static_cast<size_t>(zero_rows) * ke::kRowBytes);
+                    for (int32_t pos = rng.lo; pos < rng.hi; ++pos) {
+                        auto* row = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(pos - rng.lo) * ke::kRowBytes);
+                        for (int32_t d = 0; d < ds41::kHeadDim; ++d) row[d] = oracle_bf16(L, pos, d);
+                    }
+                } else {
+                    assert(rng.rows() == 0 && dst == nullptr);
+                }
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            ranks[static_cast<size_t>(r)].end(ids[static_cast<size_t>(r)]);
+            assert(ranks[static_cast<size_t>(r)].waits(3, 5u, D));
+            assert(ranks[static_cast<size_t>(r)].keep(3, 5u, D));
+        }
+
+        // Verify bit-exact ring restore at c = D - 200 (exercises both ring wrap-around and partial strip + ckpt0).
+        const int32_t c = D - 200;
+        const auto need = strip.missing_at(c);
+        const uint8_t* own_ptr = ranks[1].touch(3, 5u, D, need.lo);
+        assert(own_ptr != nullptr && ranks[0].touch(3, 5u, D, need.lo) == nullptr);
+        std::vector<uint8_t> gather(ke::kGatherBytes, 0u);
+        const size_t n = static_cast<size_t>(need.rows()) * ke::kRowBytes;
+        const size_t src_pitch = ranks[1].layer_bytes();
+        // 2-rank allgather fallback fits comfortably inside kGatherBytes (2 * 10 * n <= 2.5 MiB <= 5 MiB).
+        for (int32_t first_l = 0; first_l < ke::kLayers; first_l += ke::kAllGatherLayers) {
+            const int32_t nl = std::min(ke::kAllGatherLayers, ke::kLayers - first_l);
+            const size_t part = static_cast<size_t>(nl) * n;
+            assert(ke::gather_rank_off(1, part) + part <= gather.size());
+        }
+        for (int32_t L = 0; L < ke::kLayers; ++L) {
+            std::memcpy(gather.data() + static_cast<size_t>(L) * n,
+                        own_ptr + static_cast<size_t>(L) * src_pitch, n);
+        }
+        std::vector<uint16_t> ring(static_cast<size_t>(ke::kLayers) * ke::kWindow * ds41::kHeadDim, 0u);
+        const size_t ring_layer = static_cast<size_t>(ke::kWindow) * ke::kRowBytes;
+        for (const auto& run : ke::ring_runs(need)) {
+            if (run.rows <= 0) continue;
+            for (int32_t L = 0; L < ke::kLayers; ++L) {
+                std::memcpy(
+                    reinterpret_cast<uint8_t*>(ring.data()) +
+                        static_cast<size_t>(L) * ring_layer + static_cast<size_t>(run.ring_row) * ke::kRowBytes,
+                    gather.data() + static_cast<size_t>(L) * n + static_cast<size_t>(run.offset) * ke::kRowBytes,
+                    static_cast<size_t>(run.rows) * ke::kRowBytes);
+            }
+        }
+        for (int32_t L = 0; L < ke::kLayers; ++L) {
+            const int32_t cold_start_P = (L < 20) ? 0 : std::max(0, (D + 22) - ke::layer_rows(L));
+            for (int32_t pos = need.lo; pos < need.hi; ++pos) {
+                if (pos < cold_start_P) continue;
+                const size_t off = (static_cast<size_t>(L) * ke::kWindow + static_cast<size_t>(pos % ke::kWindow)) * ds41::kHeadDim;
+                for (int32_t d = 0; d < ds41::kHeadDim; ++d) assert(ring[off + static_cast<size_t>(d)] == oracle_bf16(L, pos, d));
+            }
+        }
+
+        // Fill all 16 TP2 slots into the 8-strip LRU pool and verify both ranks evict in exact lockstep.
+        for (int32_t s = 0; s < 16; ++s) {
+            const uint64_t id0 = ranks[0].begin(strip, s, 100u + static_cast<uint64_t>(s));
+            const uint64_t id1 = ranks[1].begin(strip, s, 100u + static_cast<uint64_t>(s));
+            assert(id0 != 0u && id0 == id1);
+            for (int32_t L = 0; L < ke::kLayers; ++L) {
+                const int32_t first = (L < 20) ? sh32k.start : std::max(sh32k.start, D - ke::layer_rows(L));
+                const int32_t m = D - first;
+                (void)ranks[0].tap(id0, L, s, first, m, nullptr);
+                (void)ranks[1].tap(id1, L, s, first, m, nullptr);
+            }
+            ranks[0].end(id0);
+            ranks[1].end(id1);
+            assert(ranks[0].keep(s, 100u + static_cast<uint64_t>(s), D));
+            assert(ranks[1].keep(s, 100u + static_cast<uint64_t>(s), D));
+        }
+        for (int32_t s = 0; s < 16; ++s) {
+            const bool k0 = ranks[0].kept(s, 100u + static_cast<uint64_t>(s), D) != nullptr;
+            const bool k1 = ranks[1].kept(s, 100u + static_cast<uint64_t>(s), D) != nullptr;
+            assert(k0 == k1 && k0 == (s >= 8));
+        }
+    }
     test_wiring_contract();
     std::printf("[ALL PASS] test_kept_end_host\n");
     return 0;
