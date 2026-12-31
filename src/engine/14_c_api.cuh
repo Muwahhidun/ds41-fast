@@ -3679,7 +3679,7 @@ static ds41_status_t ds41_engine_submit_internal(
             bool committed = false;
             if (child >= 0) {
                 resume_child_guard.slot = child;
-                if (!resume_child_from_parked_lockstep_locked(engine, child, resume_donor, resume_plan, &committed)) {
+                if (!resume_child_from_parked_lockstep_locked(engine, child, resume_donor, resume_plan, &committed, req_glp_active)) {
                     // Fatal on every rank (vote transport or a rollback failed somewhere): no lockstep
                     // broadcast into a failed mesh; drop the child locally and abort.
                     resume_child_guard.release();

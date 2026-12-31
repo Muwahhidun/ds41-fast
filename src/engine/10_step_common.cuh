@@ -1770,7 +1770,8 @@ inline bool prefix_resume_apply_and_vote_locked(
     int32_t keep_len,
     bool* committed,
     int32_t l20_prompt_len = 0,
-    bool kept_end = false
+    bool kept_end = false,
+    bool glp_active = true
 ) {
     if (committed) *committed = false;
     if (!admission_preflush_all_ranks_locked(engine, "prefix_resume")) return false;
@@ -1812,6 +1813,7 @@ inline bool prefix_resume_apply_and_vote_locked(
         return false;
     }
     if (resumed && (l20_prompt_len > 0 || kept_end)) {
+        ds41::runtime::Ds41Tp4Runtime::StepGlpGuard resume_glp_guard(&engine->tp4_runtime, glp_active);
         std::string rerr;
         bool ran = false; // an exception on one rank must not leave the others waiting in a collective
         try {
@@ -1842,15 +1844,18 @@ inline bool resume_child_from_parked_lockstep_locked(
     int32_t child_slot,
     int32_t donor_slot,
     const ds41::prefix_resume::Plan& plan,
-    bool* committed
+    bool* committed,
+    bool req_glp_active
 ) {
     if (committed) *committed = false;
     if (!plan.found) return true;
     const bool l20 = plan.level == ds41::prefix_resume::kLevelL20;
     const bool kept_end = plan.level == ds41::prefix_resume::kLevelKeptEnd;
-    const uint32_t adopt_flag = kept_end
-        ? ds41::prefix_resume::kAdoptFlagKeptEnd
-        : (l20 ? ds41::prefix_resume::kAdoptFlagL20 : ds41::prefix_resume::kAdoptFlagResume);
+    const uint32_t adopt_flag =
+        (kept_end
+            ? ds41::prefix_resume::kAdoptFlagKeptEnd
+            : (l20 ? ds41::prefix_resume::kAdoptFlagL20 : ds41::prefix_resume::kAdoptFlagResume)) |
+        ds41::prefix_resume::adopt_glp_flag(engine->tp4_runtime.glp_loaded_active(), req_glp_active);
     if (engine->cluster.is_active() && engine->cfg.rank == 0) {
         if (!engine->cluster.broadcast_adopt_parked(
                 child_slot, static_cast<int32_t>(adopt_flag),
@@ -1861,7 +1866,7 @@ inline bool resume_child_from_parked_lockstep_locked(
     }
     bool ok = false;
     if (!prefix_resume_apply_and_vote_locked(engine, child_slot, donor_slot, plan.replay_start, plan.keep_len, &ok,
-                                             l20 ? plan.prompt_len : 0, kept_end)) {
+                                             l20 ? plan.prompt_len : 0, kept_end, req_glp_active)) {
         return false;
     }
     if (!ok) return true;
@@ -2571,7 +2576,7 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
                 // From the broadcast on, an exception must end in the terminal path: the ranks agree
                 // on the child's state and this request does not record it yet.
                 engine->step_committed_mutation = true;
-                if (!resume_child_from_parked_lockstep_locked(engine, r.slot_id, c.slot_id, c.plan, committed)) {
+                if (!resume_child_from_parked_lockstep_locked(engine, r.slot_id, c.slot_id, c.plan, committed, r.glp_active)) {
                     if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "prefix_inflight attach fatal");
                     return false;
                 }

@@ -576,7 +576,7 @@ static pr::InflightChoice plan_held_request_locked(ds41_engine_t* e, const Activ
     c.plan.replay_start = 8192 - 2560;
     return c;
 }
-static bool resume_child_from_parked_lockstep_locked(ds41_engine_t* e, int32_t child, int32_t donor, const pr::Plan& p, bool* committed) {
+static bool resume_child_from_parked_lockstep_locked(ds41_engine_t* e, int32_t child, int32_t donor, const pr::Plan& p, bool* committed, bool = true) {
     e->tp4_runtime.pool.share(child, donor, p.keep_len);
     return *committed = true;
 }

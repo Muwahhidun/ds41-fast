@@ -504,9 +504,18 @@ inline constexpr uint32_t kAdoptFlagShare = 0x00020000u;
 inline constexpr uint32_t kAdoptFlagL20 = 0x00040000u;
 // TP4 kept prompt-end tail checkpoint: payload int32 {c, prompt_len, donor_slot}.
 // Ranks agree at startup on ds41::kept_end::startup_tag.
-inline constexpr uint32_t kAdoptFlagKeptEnd = 0x00080000u;
-inline constexpr uint32_t kAdoptFlagMask = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20 | kAdoptFlagKeptEnd;
+inline constexpr uint32_t kAdoptFlagKeptEnd    = 0x00080000u;
+// Dual-GLP mode: request resuming via CMD_ADOPT_PARKED is an unsteered stock request
+// (matches kFwdFlagGlpDisable so workers disable GLP steering during L20/kept resume).
+inline constexpr uint32_t kAdoptFlagGlpDisable = 0x00100000u;
+inline constexpr uint32_t kAdoptFlagMask       = kAdoptFlagResume | kAdoptFlagShare | kAdoptFlagL20 | kAdoptFlagKeptEnd;
 inline constexpr bool adopt_has_payload(uint32_t flags) noexcept { return (flags & kAdoptFlagMask) != 0u; }
+inline constexpr uint32_t adopt_glp_flag(bool glp_loaded_active, bool req_glp_active) noexcept {
+    return (glp_loaded_active && !req_glp_active) ? kAdoptFlagGlpDisable : 0u;
+}
+inline constexpr bool adopt_glp_active(bool glp_loaded_active, uint32_t flags) noexcept {
+    return glp_loaded_active && ((flags & kAdoptFlagGlpDisable) == 0u);
+}
 
 // DS41_PREFIX_SHARE (default 1; "0" = consuming adoption as before).
 inline bool share_enabled_from_env() noexcept {

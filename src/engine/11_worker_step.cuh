@@ -792,6 +792,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                 const bool well_formed = positions.size() >= 3u;
                 const bool l20 = (static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagL20) != 0u;
                 const bool kept_end = (static_cast<uint32_t>(spec_k_cmd) & ds41::prefix_resume::kAdoptFlagKeptEnd) != 0u;
+                const bool resume_glp_active = ds41::prefix_resume::adopt_glp_active(
+                    engine->tp4_runtime.glp_loaded_active(), static_cast<uint32_t>(spec_k_cmd));
                 bool committed = false;
                 if (!prefix_resume_apply_and_vote_locked(
                         engine, reset_slot_id,
@@ -799,7 +801,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                         well_formed ? positions[0] : 0,
                         well_formed ? positions[(l20 || kept_end) ? 0 : 1] : 0,
                         // Never 0 with the flag: a rejected command must roll back the store here too.
-                        &committed, l20 ? std::max(1, well_formed ? positions[1] : 0) : 0, kept_end)) {
+                        &committed, l20 ? std::max(1, well_formed ? positions[1] : 0) : 0, kept_end,
+                        resume_glp_active)) {
                     return DS41_ERR_INTERNAL;
                 }
                 return DS41_OK;
