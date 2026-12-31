@@ -289,8 +289,14 @@ def compute_issue90_trial(
     )
     check(solo_short.ttft_s > 0.0 and solo_long.ttft_s > 0.0, "non-positive solo TTFT")
 
+    # Both fractions use the solo TTFT. A slower paired run must not hide late sends.
+    delay_ns = paired_short.send_ns - paired_long.send_ns
+    baseline_ns = solo_long.first_text_ns - solo_long.send_ns
     return {
         "offset_frac": offset_frac,
+        "actual_offset_frac": delay_ns / baseline_ns,
+        "send_delay_ms": delay_ns / 1e6,
+        "send_drift_ms": (delay_ns - offset_frac * baseline_ns) / 1e6,
         "injected_before_long_first_text": True,
         "overlap_evidence": "before_first_text",
         "parity_ok": True,
@@ -306,6 +312,13 @@ def compute_issue90_trial(
         "paired_long_total_ms": round(paired_long.total_s * 1000.0, 2),
         "short_answered_before_long": paired_short.first_text_ns < paired_long.first_text_ns,
     }
+
+
+def check_send_drift(trials: Sequence[Dict[str, Any]], limit_ms: Optional[float]) -> None:
+    if limit_ms is not None:
+        for trial in trials:
+            drift = trial["send_drift_ms"]
+            check(abs(drift) <= limit_ms, f"Issue #90 send drift {drift:+.3f} ms outside ±{limit_ms} ms")
 
 
 def _make_conn(url: urllib.parse.SplitResult, timeout: float) -> http.client.HTTPConnection:
@@ -766,13 +779,13 @@ def format_summary_table(receipt: Dict[str, Any]) -> str:
         lines.append("")
         lines.append("Issue #90 No-Writer Arrival (0 residents, cached=0, greedy parity verified)")
         lines.append(
-            f"  {'Offset':>8} {'Short TTFT ms':>14} {'Solo Short ms':>14} {'Short x':>9} "
+            f"  {'Target':>8} {'Actual':>8} {'Drift ms':>10} {'Short TTFT ms':>14} {'Solo Short ms':>14} {'Short x':>9} "
             f"{'Long TTFT ms':>13} {'Short<Long':>11}"
         )
         lines.append("  " + "-" * 73)
         for tr in i90["trials"]:
             lines.append(
-                f"  {tr['offset_frac']:>7.2f}x {tr['paired_short_ttft_ms']:>14.2f} "
+                f"  {tr['offset_frac']:>7.2f}x {tr['actual_offset_frac']:>7.2f}x {tr['send_drift_ms']:>+10.2f} {tr['paired_short_ttft_ms']:>14.2f} "
                 f"{tr['solo_short_ttft_ms']:>14.2f} {tr['short_ttft_ratio']:>8.3f}x "
                 f"{tr['paired_long_ttft_ms']:>13.2f} {str(tr['short_answered_before_long']):>11}"
             )
@@ -796,6 +809,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--short-max-tokens", type=int, default=16)
     ap.add_argument("--issue90-offsets", default="0.25,0.50,0.75",
                     help="comma-separated fractions of solo long TTFT in (0, 1)")
+    ap.add_argument("--max-send-drift-ms", type=float,
+                    help="invalidate an Issue #90 run if an actual send misses its target by more than this many ms")
     ap.add_argument("--ready-events", type=int, default=10,
                     help="nonempty SSE events required per resident before shock injection")
     ap.add_argument("--min-overlap-s", type=float, default=0.3,
@@ -817,6 +832,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ap.error("--min-overlap-s must be > 0")
     if args.timeout <= 0.0:
         ap.error("--timeout must be > 0")
+    if args.max_send_drift_ms is not None and not (0 <= args.max_send_drift_ms < math.inf):
+        ap.error("--max-send-drift-ms must be finite and nonnegative")
     offsets: List[float] = []
     for raw in args.issue90_offsets.split(","):
         raw = raw.strip()
@@ -871,6 +888,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "short_lines": args.short_lines,
             "short_max_tokens": args.short_max_tokens,
             "issue90_offsets": args.offsets,
+            "max_send_drift_ms": args.max_send_drift_ms,
             "ready_events": args.ready_events,
             "min_overlap_s": args.min_overlap_s,
             "seed": args.seed,
@@ -955,6 +973,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 solo_long=pure_p_rec,
                 out_record=i90_rec,
             )
+
+            # Keep the measured offsets in the receipt even when the run is rejected.
+            check_send_drift(i90_rec["trials"], args.max_send_drift_ms)
 
         receipt["valid"] = True
     except Exception as exc:

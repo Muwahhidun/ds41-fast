@@ -469,6 +469,10 @@ Short prompts, 256 output tokens each, `T=0` (v0.12.0). The last column compares
 | 48 | 970.6&nbsp;tok/s | 630.8&nbsp;tok/s | 14/14 |
 | 64 | **1,063.3&nbsp;tok/s** | **730.0&nbsp;tok/s** | 16/16 |
 
+### Short request during solo prefill
+
+Run `python3 tools/bench_pd_retention.py --mode issue90 --url http://127.0.0.1:8199` on an isolated server. The target and actual send offsets are fractions of the solo long request's time to first text. Positive drift means a late send. Use `--max-send-drift-ms 50` to reject trials more than 50 ms early or late. The JSON retains the measurements. Client sends alone cannot establish when the engine started reading a request.
+
 ### Pauses when another prompt arrives
 
 Measure both sides of a prefill change. Running streams may pause less while the new requests wait longer for their first text.
