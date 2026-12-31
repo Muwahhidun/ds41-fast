@@ -775,7 +775,7 @@ Read by `ds41-serve` on rank 0. Set them in `DS41_ENV`.
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_RDMA_TRAFFIC_CLASS` | `0` | RoCEv2 GRH `traffic_class` (`0..255`) applied to switched RDMA QPs and used as fallback for `sparknet` when `SPARKNET_ROCE_TRAFFIC_CLASS` is unset. Keep `0` on non-PFC fabrics; set `106` for standard RoCEv2 DSCP 26 / ECN / TC3 lossless PFC fabrics. |
+| `DS41_RDMA_TRAFFIC_CLASS` | `0` | RoCEv2 GRH `traffic_class` (`0..255`) applied to switched RDMA QPs and used as fallback for `sparknet` when `SPARKNET_ROCE_TRAFFIC_CLASS` is unset. Keep `0` on non-PFC fabrics; set `106` for standard RoCEv2 DSCP 26 / ECN / TC3 lossless PFC fabrics. [Check both rails on TP=4 switched](tp4.md#check-both-rails-on-a-lossless-switch). |
 | `DS41_ROCE_TD_VERBS` | `0` (two nodes: `1`) | On by default with two nodes (`0` disables), opt-in with three and four (`1` enables), no effect with one. Posts RDMA writes through a thread domain, which saves the lock of the send queue. A device without support falls back to the normal calls. [More](#ds41_roce_td_verbs) |
 | `DS41_ROCE_QP_TIMEOUT` | `14` (v0.6.0 to v0.19.0: `10`) | How long the network card waits for the other Spark before it sends again, as a power of two (`6..20`; `14` is 67&nbsp;ms, and the card can change single waits). It gives up after several tries, and then the engine stops. Not used with sparknet, as on a [ring of four](switchless-ring.md). |
 | `DS41_RDMA_SETUP_TIMEOUT_MS` | `180000` | Longest time in milliseconds (`1000..600000`) for setting up one RDMA link at the start. The ranks then wait for each other as long as all links together may take, plus 60&nbsp;s. |
