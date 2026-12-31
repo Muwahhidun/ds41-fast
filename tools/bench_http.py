@@ -17,7 +17,10 @@ def metrics(port):
         check(response.status == 200, "cannot read engine counters")
         values = {}
         for line in response.read().decode().splitlines():
-            if line.startswith("ds41_") and "{" not in line:
+            if line.startswith('ds41_prefix_requests_total{outcome="'):
+                name, value, *_ = line.split()
+                values[name[5:]] = int(value)
+            elif line.startswith("ds41_") and "{" not in line:
                 name, value, *_ = line.split()
                 if value.isdecimal():
                     values[name[5:]] = int(value)
