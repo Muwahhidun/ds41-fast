@@ -2194,6 +2194,8 @@ type StepResult = Result<StepBatch, i32>;
 
 /// The driver's end of the queue of one request. It never waits for the reader.
 struct StepSender {
+    // Logical admission reservation, released along with the active sender.
+    kv_tokens: usize,
     tx: mpsc::Sender<StepResult>,
     reserve: Arc<pace::Reserve>,
     max_unread: usize,
@@ -2202,7 +2204,7 @@ struct StepSender {
 impl StepSender {
     fn new(reserve: Arc<pace::Reserve>, max_unread: usize) -> (Self, Receiver<StepResult>) {
         let (tx, rx) = mpsc::channel();
-        (Self { tx, reserve, max_unread }, rx)
+        (Self { tx, reserve, max_unread, kv_tokens: 0 }, rx)
     }
 
     /// False: nobody reads any more, or the client of a stream reads too slowly; then its handler gets `SLOW_CLIENT` behind the
@@ -2372,6 +2374,12 @@ struct SubmitJob {
     /// When the request came. `None` = never in the waiting list.
     arrived: Option<Instant>,
     client: waitlist::Client,
+}
+
+impl SubmitJob {
+    fn kv_tokens(&self) -> usize {
+        self.prompt_ids.len().saturating_add(self.params.max_tokens.max(0) as usize)
+    }
 }
 
 type PromptLogprobsResult = Result<ffi::PromptLogprobsOutput, GenerationError>;
@@ -3701,6 +3709,11 @@ fn driver_loop(
         && engine.supports_vision_async() && engine.info().vision_weights_zero_copy == 1
         && !vision_cache::global().verify();
     let waiting = RefCell::new(waiting);
+    // Separate the shared pool from the single-request context limit.
+    let pool = engine.info().kv_pool_tokens as usize;
+    let available = |active: &HashMap<u64, StepSender>| {
+        active.values().fold(if pool == 0 { usize::MAX } else { pool }, |n, s| n.saturating_sub(s.kv_tokens))
+    };
     let mut room = false; // a place got free since the waiting list was last served
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
     // immediately returns HTTP 503 AND every current, queued, active, and future request
@@ -4086,7 +4099,11 @@ fn driver_loop(
             if serve_list {
                 room = waiting.borrow().place_free(&engine.metrics());
             }
-            let waited = if serve_list && room { waiting.borrow_mut().pop() } else { None };
+            let waited = if serve_list && room {
+                let ready = waiting.borrow_mut().pop_ready(available(&active_senders));
+                room = ready.is_some();
+                ready
+            } else { None };
             let from_list = waited.is_some();
             let Some(job) = waited.or_else(|| pending_submits.pop_front()) else { break };
             if !from_list {
@@ -4096,6 +4113,7 @@ fn driver_loop(
                 let behind = !waiting.borrow().is_empty() && waiting.borrow().may_hold(&job);
                 if behind && !job.cancelled.load(Ordering::SeqCst) {
                     waiting.borrow_mut().push(job);
+                    room = true; // a smaller arrival may fit
                     continue;
                 }
             }
@@ -4126,11 +4144,15 @@ fn driver_loop(
                 &job.opts,
                 job.grammar.as_ref(),
             );
-            // The engine also says this for a request that does not fit into the memory; that one does not wait.
-            if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) && !waiting.borrow().place_free(&engine.metrics()) {
-                waiting.borrow_mut().push(job);
-                room = false;
-                continue;
+            // Admission is also used for hard memory failures. Only hold when a known
+            // running reservation or a full slot table explains the refusal.
+            if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) {
+                let full = !waiting.borrow().place_free(&engine.metrics());
+                if full || job.kv_tokens() > available(&active_senders) {
+                    waiting.borrow_mut().push(job);
+                    room = !full;
+                    continue;
+                }
             }
             // A cancelled request can keep its place for more than the one step above, while others wait for its prompt.
             // The health probe does not wait: that all places are taken is a good answer for it.
@@ -4170,6 +4192,7 @@ fn driver_loop(
                     continue;
                 }
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
+                job.tok_tx.kv_tokens = job.kv_tokens();
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
                 prefix = engine
@@ -14482,6 +14505,67 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!(waits.join().unwrap(), Ok(3));
         });
         assert_eq!(read_all(&running[0]).unwrap(), 40);
+    }
+
+    fn kv_waitlist(requests: u32, seconds: u32) -> (Arc<ffi::LoadedEngine>, EngineDriver) {
+        let cfg = ffi::EngineLoadConfig { max_slots: 6, max_model_len: 256, kv_pool_tokens: 128, ..Default::default() };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
+        let limits = waitlist::Limits::new(&engine.info(), requests, 128, seconds);
+        let driver = EngineDriver::with_waitlist(Arc::clone(&engine), 0, ModelCatalog::single(DEFAULT_MODEL_ID), limits);
+        engine.mock_steps(0);
+        (engine, driver)
+    }
+
+    #[test]
+    fn waitlist_kv_pressure_respects_limits_and_disconnects() {
+        for requests in [0, 1] {
+            let (engine, driver) = kv_waitlist(requests, 1);
+            let first = driver.submit(&short_req(10, 80), vec![0, 42]).unwrap();
+            if requests == 0 {
+                assert_eq!(ask(&driver, 11, 60, &|| false).err(), Some(BUSY));
+            } else {
+                let gone = AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    let wait = s.spawn(|| ask(&driver, 12, 60, &|| gone.load(Ordering::Acquire)));
+                    wait_for("blocked", || waitlist_metric(&driver, "requests") == 1);
+                    assert_eq!(ask(&driver, 13, 60, &|| false).err(), Some(BUSY));
+                    gone.store(true, Ordering::Release);
+                    assert!(wait.join().unwrap().is_err());
+                });
+                wait_for("cancel freed queue", || waitlist_metric(&driver, "requests") == 0);
+                assert_eq!(ask(&driver, 14, 60, &|| false).err(), Some(BUSY));
+                for k in ["full", "expired", "left"] {
+                    assert_eq!(waitlist_metric(&driver, &format!("total{{outcome=\"{k}\"}}")), 1);
+                }
+                assert_eq!(waitlist_metric(&driver, "bytes"), 0);
+            }
+            engine.mock_steps(u32::MAX);
+            assert_eq!(read_all(&first), Ok(80));
+            assert_eq!(engine.metrics().emitted_tokens_total, 80);
+        }
+    }
+
+    #[test]
+    fn waitlist_kv_pressure_with_free_slots() {
+        let (engine, driver) = kv_waitlist(8, 5);
+        let first = driver.submit(&short_req(10, 80), vec![0, 42]).unwrap();
+        assert_eq!(ask(&driver, 11, 127, &|| false).err(), Some(BUSY)); // never fits
+        std::thread::scope(|s| {
+            let large = s.spawn(|| ask(&driver, 12, 60, &|| false).and_then(|rx| read_all(&rx)));
+            wait_for("kv wait despite free slots", || large.is_finished() || waitlist_metric(&driver, "requests") == 1);
+            assert!(!large.is_finished(), "temporary KV pressure was refused");
+            let a = ask(&driver, 13, 3, &|| false).unwrap();
+            let b = ask(&driver, 14, 3, &|| false).unwrap();
+            let third = s.spawn(|| ask(&driver, 15, 3, &|| false).and_then(|rx| read_all(&rx)));
+            wait_for("bounded bypass", || waitlist_metric(&driver, "requests") == 2);
+            engine.mock_steps(u32::MAX);
+            assert_eq!(large.join().unwrap(), Ok(60));
+            assert_eq!(third.join().unwrap(), Ok(3));
+            assert_eq!(read_all(&a), Ok(3));
+            assert_eq!(read_all(&b), Ok(3));
+        });
+        assert_eq!(read_all(&first), Ok(80));
+        assert_eq!((waitlist_metric(&driver, "requests"), waitlist_metric(&driver, "bytes")), (0, 0));
     }
 
     #[test]

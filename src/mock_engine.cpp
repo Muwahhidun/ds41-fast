@@ -519,6 +519,13 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         engine->cfg.max_slots, ds41::ctrl::env_max_active_requests_override(),
         static_cast<int>(engine->cfg.world_size));
     if (engine->reqs.size() >= max_active) return DS41_ERR_ADMISSION;
+    // Mirror the real engine's logical KV budget independently of the slot cap.
+    if (engine->cfg.kv_pool_tokens) {
+        uint64_t tokens = prompt_len + req_max_tok;
+        for (const auto& entry : engine->reqs)
+            tokens += entry.second.prompt.size() + entry.second.params.max_tokens;
+        if (tokens > engine->cfg.kv_pool_tokens) return DS41_ERR_ADMISSION;
+    }
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 
     const uint64_t req_salt_id = opts ? opts->cache_salt_hash : 0ULL;
