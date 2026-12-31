@@ -26,8 +26,13 @@ void* operator new(std::size_t n) {
     if (void* p = std::malloc(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
+// Keep the free behind the replacement delete boundary. GCC 13 can otherwise
+// inline it into a vector destructor and diagnose a mismatched new/delete.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
 void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
 
 using ds41::edit_copy::Draft;
 using ds41::edit_copy::EditCopy;
