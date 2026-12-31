@@ -32,7 +32,12 @@ def metrics(port):
                     values[name] = int(value)
     finally:
         conn.close()
-    require(values["ds41_active_slots"] == values["ds41_queue_depth"] == 0, "engine busy")
+    for key in ("active_slots", "queue_depth", "waitlist_requests", "scoring_active", "scoring_queued"):
+        name = "ds41_" + key
+        if key in ("active_slots", "queue_depth"):
+            require(name in values, f"missing metric {name}")
+        require(values.get(name, 0) == 0, f"engine busy: {name}")
+    require("ds41_numerical_faults_total" in values, "missing numerical fault counter")
     require(values["ds41_numerical_faults_total"] == 0, "numerical fault")
     return values
 

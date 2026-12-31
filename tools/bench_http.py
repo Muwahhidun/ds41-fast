@@ -21,7 +21,11 @@ def metrics(port):
                 name, value, *_ = line.split()
                 if value.isdecimal():
                     values[name[5:]] = int(value)
-        check(values["active_slots"] == values["queue_depth"] == 0, "engine busy")
+        for key in ("active_slots", "queue_depth", "waitlist_requests", "scoring_active", "scoring_queued"):
+            if key in ("active_slots", "queue_depth"):
+                check(key in values, f"missing metric {key}")
+            check(values.get(key, 0) == 0, f"engine busy: {key}")
+        check("numerical_faults_total" in values, "missing numerical fault counter")
         check(values["numerical_faults_total"] == 0, "numerical fault")
         return values
     finally:

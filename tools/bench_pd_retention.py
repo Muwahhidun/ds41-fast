@@ -369,20 +369,32 @@ def wait_idle_metrics(
     last: Dict[str, int] = {}
     while True:
         last = fetch_metrics(url)
-        if last.get("numerical_faults_total", 0) != 0:
-            raise BenchmarkError(f"numerical_faults_total={last['numerical_faults_total']}")
-        active = last.get("active_slots", 0)
-        queued = last.get("queue_depth", 0)
-        if active == 0 and queued == 0:
-            if "slots_total" in last and needed_slots > 0:
-                check(
-                    last["slots_total"] >= needed_slots,
-                    f"insufficient slots: have {last['slots_total']}, need {needed_slots}",
-                )
+        required = {"active_slots", "queue_depth", "numerical_faults_total"}
+        if needed_slots:
+            required.add("slots_total")
+        missing = sorted(required.difference(last))
+        check(not missing, f"missing engine metrics: {missing}")
+        check(last["numerical_faults_total"] == 0, f"numerical_faults_total={last['numerical_faults_total']}")
+        if needed_slots:
+            check(last["slots_total"] >= needed_slots,
+                  f"insufficient slots: have {last['slots_total']}, need {needed_slots}")
+        # Older engines and servers with the waitlist disabled omit these gauges.
+        gauges = ("active_slots", "queue_depth", "waitlist_requests", "scoring_queued", "scoring_active")
+        busy = {key: last[key] for key in gauges if last.get(key, 0)}
+        if not busy:
             return last
         if time.monotonic() >= deadline:
-            raise BenchmarkError(f"server not idle: active_slots={active} queue_depth={queued}")
+            raise BenchmarkError(f"server not idle: {busy}")
         time.sleep(0.05)
+
+
+def finish_arm(url: urllib.parse.SplitResult, before: Dict[str, int], records: Sequence[StreamRecord]) -> None:
+    after = wait_idle_metrics(url)
+    key = "emitted_tokens_total"
+    check(key in before and key in after, "missing emitted token counter")
+    delta = after[key] - before[key]
+    check(delta >= 0, "emitted token counter reset")
+    check(delta == sum(r.completion_tokens for r in records), "unexpected generation during benchmark arm")
 
 
 def build_resident_prompt(run_id: str, idx: int) -> str:
@@ -553,9 +565,10 @@ def wait_for_ready_signals(
     while True:
         if any(job.done() and job.exception() is not None for job in jobs):
             _collect_job_results(jobs)
-        for job in jobs:
+        for i, (signal, job) in enumerate(zip(signals, jobs)):
             if job.done():
-                job.result()  # Surface unexpected early completion if a signal never fired.
+                job.result()
+                check(signal.is_set(), f"resident {i} finished before the ready barrier")
         pending = next((ev for ev in signals if not ev.is_set()), None)
         if pending is None:
             return
@@ -591,7 +604,7 @@ def run_pure_d(
     allow_short_decode: bool,
 ) -> List[StreamRecord]:
     n = len(resident_prompts)
-    wait_idle_metrics(url, needed_slots=n)
+    before = wait_idle_metrics(url, needed_slots=n)
     payloads = [
         build_payload(model, prompt, decode_max_tokens, seed, f"pure-d-{i}-{uuid.uuid4().hex}")
         for i, prompt in enumerate(resident_prompts)
@@ -603,7 +616,7 @@ def run_pure_d(
             for i in range(n)
         ]
         records = _collect_job_results(jobs)
-    wait_idle_metrics(url)
+    finish_arm(url, before, records)
     for i, rec in enumerate(records):
         if not allow_short_decode:
             check(
@@ -628,7 +641,7 @@ def run_mixed_pd(
     allow_short_decode: bool,
 ) -> Tuple[StreamRecord, List[StreamRecord]]:
     n = len(resident_prompts)
-    wait_idle_metrics(url, needed_slots=n + 1)
+    before = wait_idle_metrics(url, needed_slots=n + 1)
     res_payloads = [
         build_payload(model, prompt, decode_max_tokens, seed, f"mixed-d-{i}-{uuid.uuid4().hex}")
         for i, prompt in enumerate(resident_prompts)
@@ -661,7 +674,7 @@ def run_mixed_pd(
             for job in res_jobs:
                 job.cancel()
             raise
-    wait_idle_metrics(url)
+    finish_arm(url, before, [*res_recs, cold_rec])
     for i, rec in enumerate(res_recs):
         if not allow_short_decode:
             check(
@@ -690,10 +703,10 @@ def run_issue90_arm(
     result.setdefault("trials", [])
 
     if solo_long is None:
-        wait_idle_metrics(url, needed_slots=1)
+        before = wait_idle_metrics(url, needed_slots=1)
         long_payload = build_payload(model, long_prompt, cold_max_tokens, seed, f"i90-sl-{uuid.uuid4().hex}")
         solo_long = stream_chat(url, "issue90_solo_long", long_payload, timeout)
-        wait_idle_metrics(url)
+        finish_arm(url, before, [solo_long])
     result["solo_long"] = {
         "prompt_tokens": solo_long.prompt_tokens,
         "ttft_ms": round(solo_long.ttft_s * 1000.0, 2),
@@ -702,10 +715,10 @@ def run_issue90_arm(
         "digest": solo_long.digest,
     }
 
-    wait_idle_metrics(url, needed_slots=1)
+    before = wait_idle_metrics(url, needed_slots=1)
     short_payload = build_payload(model, short_prompt, short_max_tokens, seed, f"i90-ss-{uuid.uuid4().hex}")
     solo_short = stream_chat(url, "issue90_solo_short", short_payload, timeout)
-    wait_idle_metrics(url)
+    finish_arm(url, before, [solo_short])
     result["solo_short"] = {
         "prompt_tokens": solo_short.prompt_tokens,
         "ttft_ms": round(solo_short.ttft_s * 1000.0, 2),
@@ -715,7 +728,7 @@ def run_issue90_arm(
     }
 
     for frac in offsets:
-        wait_idle_metrics(url, needed_slots=2)
+        before = wait_idle_metrics(url, needed_slots=2)
         p_long = build_payload(model, long_prompt, cold_max_tokens, seed, f"i90-pl-{frac}-{uuid.uuid4().hex}")
         p_short = build_payload(model, short_prompt, short_max_tokens, seed, f"i90-ps-{frac}-{uuid.uuid4().hex}")
         long_sent = threading.Event()
@@ -730,7 +743,7 @@ def run_issue90_arm(
             short_job = pool.submit(stream_chat, url, f"issue90_short_{frac}", p_short, timeout)
             paired_short = short_job.result()
             paired_long = long_job.result()
-        wait_idle_metrics(url)
+        finish_arm(url, before, [paired_long, paired_short])
         result["trials"].append(
             compute_issue90_trial(frac, solo_long, solo_short, paired_long, paired_short)
         )
@@ -920,12 +933,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         pure_p_rec: Optional[StreamRecord] = None
         if args.mode in ("all", "pd"):
-            wait_idle_metrics(url, needed_slots=args.residents + 1)
+            before = wait_idle_metrics(url, needed_slots=args.residents + 1)
             pure_p_payload = build_payload(
                 model, cold_prompt, args.cold_max_tokens, args.seed, f"pure-p-{uuid.uuid4().hex}"
             )
             pure_p_rec = stream_chat(url, "pure_p", pure_p_payload, args.timeout)
-            wait_idle_metrics(url)
+            finish_arm(url, before, [pure_p_rec])
             pure_d_recs = run_pure_d(
                 url,
                 model,
