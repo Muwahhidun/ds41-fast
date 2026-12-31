@@ -205,7 +205,7 @@ More: [known limits](one-and-two-sparks-details.md#known-limits).
 | Everything is slower than in the results | Check that both devices of the cable are in `DS41_VERBS`, and measure the cable as shown [above](#cable-and-addresses) |
 | New conversations with the same system prompt and tools start slowly | `DS41_PREFIX_SPLIT=1` keeps that part for later ones ([details](one-and-two-sparks-details.md#shared-beginnings-of-conversations)) |
 | Other programs run on the same Spark, and the server stops with `WATCHDOG_KILL` in the log | `auto` counts only the memory that is free at the start. Start the other programs first, or leave more room: set `DS41_TP2_AVG_CAP` to 24 less than `avg_cap=` in the log of the start, together with `DS41_TP2_PREFILL_BANK_SLOTS=48`, which `auto` uses too if at least 48&nbsp;GiB are free. That leaves about 4.5&nbsp;GiB more on each Spark, and answers get a little slower |
-| Long prompts or images get HTTP 503, and the message names memory | Look for `avg_cap=` in the log of the start and set `DS41_TP2_AVG_CAP` to 16 less. Each further step down frees about 360&nbsp;MiB on each Spark. With a number, `DS41_PREFILL_LONG_ROWS` is off, and `DS41_TP2_PREFILL_BANK_SLOTS` is `8` unless you set it |
+| Long prompts or images get HTTP 503, and the message names memory | To keep long prefill, try `DS41_TP2_EXTRA_HEADROOM_MIB=2048` with `DS41_TP2_AVG_CAP=auto` and restart both Sparks. For a fixed budget, look for `avg_cap=` in the startup log and set `DS41_TP2_AVG_CAP` to 16 less. Each further step down frees about 360&nbsp;MiB on each Spark. With a number, `DS41_PREFILL_LONG_ROWS` is off, and `DS41_TP2_PREFILL_BANK_SLOTS` is `8` unless you set it |
 | Everything pauses for seconds after days of use | Free memory is in small pieces: [Long pauses](running.md#long-pauses) |
 
 <a id="settings--tuning"></a>
@@ -218,6 +218,7 @@ The defaults are good values for two Sparks, and the launcher sets the same ones
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 9&nbsp;MiB. Experts are stored a little smaller, so more of them fit than the number says |
+| `DS41_TP2_EXTRA_HEADROOM_MIB` | `0` | With two Sparks and `DS41_TP2_AVG_CAP=auto`, increase the startup memory target on each Spark by this many MiB for KV growth and images. Fewer experts may stay in RAM, which can slow generation. The runtime memory floor stays the same. Use whole numbers from `0` to `8192`. Larger values are capped at `8192`. Invalid values give `0` |
 | `DS41_DECODE_SHARE` | `0` | Percent of the time for running answers while prompts are being read, up to `90` |
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
 | `DS41_VISION` | `1` | `0` turns images off. This saves no memory while nobody sends one: the encoder is loaded for the first image |

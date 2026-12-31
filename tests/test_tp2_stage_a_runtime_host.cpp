@@ -249,6 +249,17 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(sa::resolve_tp2_avg_cap("240") == 240u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("notanumber") == 267u);
 
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", nullptr) == 0u);
+    for (const char* raw : {"", "0", "-1", " -1", "2048MiB"}) {
+        REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", raw) == 0u);
+    }
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "AUTO", "2048") == 2048u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", "8192") == 8192u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "auto", "8193") == 8192u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, "252", "2048") == 0u);
+    REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(2, nullptr, "2048") == 0u);
+    for (int world : {1, 3, 4}) REQ_CHECK(sa::resolve_tp2_extra_headroom_mib(world, "auto", "2048") == 0u);
+
     // Pool mode selector: Mode A (`HybridCudaMallocHostNuma`) default ON, Mode B clean fallback
     REQ_CHECK(sa::resolve_tp2_pool_mode(nullptr) == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
     REQ_CHECK(sa::resolve_tp2_pool_mode("") == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
@@ -758,6 +769,15 @@ static void test_budget_counts_engram_buffers() {
         const auto total = sa::solve_common_auto_total_slots(now.data(), world, profile, writable);
         REQ_CHECK(total == sa::solve_common_auto_total_slots(old.data(), world, profile, writable));
         REQ_CHECK(total > sa::solve_common_auto_total_slots(raised.data(), world, profile, writable));
+
+        // With the same admission floor, only the two-node plan gives up slots for extra headroom.
+        auto extra = now;
+        for (int rank = 0; rank < world; ++rank) {
+            extra[rank].target_headroom_mib += sa::resolve_tp2_extra_headroom_mib(world, "auto", "2048");
+        }
+        const auto fewer = sa::solve_common_auto_total_slots(extra.data(), world, profile, writable);
+        REQ_CHECK(world == 2 ? fewer > 0u && fewer < total : fewer == total);
+        if (world == 2) REQ_CHECK(extra[0].fits(fewer, profile) && extra[1].fits(fewer, profile));
     }
     // With DS41_TP1_ROTATE_SLOTS, 8 slots of each layer lie in slabs of their own. The slabs of the layers are shorter, so others of them
     // fit into the display memory. An automatic plan knows that. A fixed cap that starts without these slots may not start with them:

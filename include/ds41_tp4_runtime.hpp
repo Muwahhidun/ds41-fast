@@ -228,6 +228,13 @@ inline bool is_tp2_avg_cap_auto(const char* env_avg_cap) noexcept {
     return std::strcmp(env_avg_cap, "auto") == 0 || std::strcmp(env_avg_cap, "AUTO") == 0;
 }
 
+// Extra room for KV growth and the vision encoder at startup. Keep the runtime admission floor unchanged.
+inline uint32_t resolve_tp2_extra_headroom_mib(int world_size, const char* env_avg_cap, const char* raw) noexcept {
+    if (world_size != 2 || !is_tp2_avg_cap_auto(env_avg_cap)) return 0u;
+    if (!raw || raw[0] < '0' || raw[0] > '9') return 0u; // strtoull also accepts a minus sign
+    return resolve_clamped_u32_env(raw, 0u, 0u, 8192u);
+}
+
 inline uint32_t resolve_tp2_avg_cap(
     const char* env_avg_cap = nullptr,
     uint32_t default_avg_cap = kDefaultAvgCap

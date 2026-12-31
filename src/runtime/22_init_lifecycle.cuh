@@ -3055,8 +3055,13 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
     uint32_t total_slots = 0u;
+    const uint32_t extra_mib = tp2_stage_a::resolve_tp2_extra_headroom_mib(
+        weights_->world_size(), env_avg_cap, std::getenv("DS41_TP2_EXTRA_HEADROOM_MIB"));
+    if (extra_mib != 0u) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d extra auto headroom=%u MiB\n", weights_->rank(), extra_mib);
+    }
     const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(
-        weights_->world_size(), sort_slots, cfg_.vision_enabled, cfg_.vision_rank1_owner) -
+        weights_->world_size(), sort_slots, cfg_.vision_enabled, cfg_.vision_rank1_owner) + extra_mib -
         (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
     const uint64_t engram_later_bytes = engram_.startup_bytes ? uint64_t{engram_.startup_bytes(cfg_.max_batch_tokens)} : 0ULL;
     uint32_t avg_cap = 0u, min_cap = 0u, max_cap = 0u, active_slabs = 0u;
