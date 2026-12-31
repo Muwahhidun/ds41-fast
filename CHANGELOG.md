@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.22.1 — 2026-12-31
+
+Maintenance and speed-fix release for v0.22.0: 5.7× faster cached follow-up turns on two Sparks, faster single-chat decode after long prompts across topologies, GLP resume correctness, waitlist KV-pressure handling, and community PRs. Output stays bit-for-bit identical (`0-ULP`).
+
+**Faster**
+
+- **Two Sparks, cached follow-up turns (`prefix_kept_end`):** enabled prompt-end SWA tail checkpoints on TP=2 (matching TP=1, TP=3 and TP=4). Verified with `DS41_PREFIX_DIGEST=1` across 2K, 16K and 32K prompts: identical repeat TTFT drops from ~1.01&nbsp;s to **0.17–0.18&nbsp;s** (**5.7× faster**), 100% `0-ULP` bit-identical.
+- **Faster single-chat decode after long prompts (16K–128K):** capped long-context neural draft depth to `K<=7` (`M<=8`) and recalibrated the KV-cost floor curve so the tree planner no longer overspends per-step decode latency at high KV occupancy. Verified in four-start alternating ABBA (`0-ULP` identical hashes):
+  - **One Spark:** +4.9% at 32K context.
+  - **Two Sparks:** flat at 12K (45.06/45.13 vs 44.97/44.86&nbsp;tok/s), **+1.6%** at 32K (49.22/49.08 → 50.02/49.85&nbsp;tok/s, −1.8&nbsp;ms/step), **+0.8%** at 96K (51.67/51.63 → 52.22/51.87&nbsp;tok/s, −4.3&nbsp;ms/step).
+  - **Three Sparks:** **+10.2%** after a 128K prompt and **+4.1%** at 23.3K (`T=0`).
+
+**Fixed**
+
+- **GLP resume guard:** `run_l20_resume` and `run_kept_resume` now run under `StepGlpGuard` so requests without GLP steering cannot inherit steering during checkpoint resume when `--glp` is active. Bumped prefix-resume wire protocol from 8 to 9 (`kAdoptFlagGlpDisable`), rejecting mixed v0.22.0 / v0.22.1 clusters cleanly at startup.
+- **Opt-in waitlist under temporary KV pressure** ([#146](https://github.com/knapcio/ds41-fast/issues/146), [PR #147](https://github.com/knapcio/ds41-fast/pull/147) by `@Muwahhidun`): when `DS41_WAITLIST` is enabled and slots are free but KV reservations are temporarily full while other requests are active, incoming requests now wait in the queue instead of returning HTTP 503 immediately.
+- **Engram Tier-2 LRU hash indexing:** shifted hash bits (`hash >> 3`) for shard bucket indexing so all buckets in each shard are utilized instead of collapsing onto 1/8 of buckets.
+- **Immediate CUDA error checks** (Refs [#144](https://github.com/knapcio/ds41-fast/issues/144)): added immediate `check_cuda` checks after indexer prep, scale, and TP=4 merge launches so any device fault is attributed to the exact kernel.
+- **GCC 13 host-test build** ([PR #135](https://github.com/knapcio/ds41-fast/pull/135) by `@christopherowen`): fixed spurious GCC 13 warning in edit-copy allocation hooks.
+
+**Added**
+
+- **TP=2 automatic expert-sizing headroom** ([PR #142](https://github.com/knapcio/ds41-fast/pull/142) by `@Muwahhidun`): optional per-rank headroom setting for auto expert sizing when serving long prompts and images.
+- **Prompt scoring observability & benchmark tools** ([PR #136](https://github.com/knapcio/ds41-fast/pull/136), [PR #137](https://github.com/knapcio/ds41-fast/pull/137), [PR #138](https://github.com/knapcio/ds41-fast/pull/138), [PR #139](https://github.com/knapcio/ds41-fast/pull/139), [PR #140](https://github.com/knapcio/ds41-fast/pull/140) by `@christopherowen`): active/queued prompt scoring gauges on `/metrics`, cleaner edit/vision/offset benchmark tooling.
+- **Contributor guidelines & templates:** added `CONTRIBUTING.md`, PR template, and bug report template.
+
+**Upgrade:** stop all Sparks, replace `ds41-serve`, `libds41_fast.so`, and `scripts/` on every node, then start ([steps](docs/running.md#upgrading-to-v0221)). Mixed v0.22.0 and v0.22.1 nodes refuse to start together. Packs and settings stay the same.
+
 ## v0.22.0 — 2026-12-31
 
 Up to 128 chats at once with four Sparks, much faster rewrites of whole files, an earlier first token in cached chats, and faster starts.

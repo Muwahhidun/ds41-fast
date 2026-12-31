@@ -6,7 +6,7 @@ There is no framework underneath. A custom C++/CUDA engine runs the model, the S
 
 There is no Docker image and no Python or PyTorch stack: just two self-contained binaries, `ds41-serve` and `libds41_fast.so`, in `~/ds41-run/`, with no system-wide installs.
 
-Version **v0.22.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.22.1** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## 🧭 Pick your topology
 
@@ -15,7 +15,7 @@ Version **v0.22.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | [older results](docs/tp4.md#results) | — | — |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | 117.0&nbsp;tok/s | 130.5&nbsp;tok/s | 0.07&nbsp;s |
 | **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | 93.0&nbsp;tok/s | 100.3&nbsp;tok/s | 0.09&nbsp;s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | 59.4&nbsp;tok/s | 64.9&nbsp;tok/s | 1.01&nbsp;s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | 59.4&nbsp;tok/s | 64.9&nbsp;tok/s | 0.18&nbsp;s |
 | **[TP=1](docs/tp1.md)** | 1 Spark | 21.8&nbsp;tok/s | 22.9&nbsp;tok/s | 0.97&nbsp;s |
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
@@ -45,8 +45,8 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 | One chat, code | 130.5 | 100.3 | 64.9 | 22.9 |
 | 4 chats, all together | 197.6 | 153.9 | 101.5 | 26.1 |
 | 16 chats, all together | 319.7 | 248.8 | 146.7 | — |
-| First token, cached 2K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 1.00&nbsp;s | 1.11&nbsp;s |
-| First token, cached 32K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 1.01&nbsp;s | 0.97&nbsp;s |
+| First token, cached 2K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 0.17&nbsp;s | 1.11&nbsp;s |
+| First token, cached 32K prompt | 0.07&nbsp;s | 0.09&nbsp;s | 0.18&nbsp;s | 0.97&nbsp;s |
 
 One chat, 4 chats and 16 chats are [`speedbench`](https://github.com/knapcio/speedbench) `balanced` with default reasoning effort (`low`): 18 prompts in 6 categories (4- and 16-chat rows show aggregate decode tok/s; one Spark was tested up to 8 chats at 27.3&nbsp;tok/s). Earlier versions of this page used `--effort high` and other tests, so do not compare their numbers directly with these. For "cached", the same long prompt comes again with a new ending.
 
