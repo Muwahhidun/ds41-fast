@@ -2376,7 +2376,40 @@ struct SubmitJob {
 
 type PromptLogprobsResult = Result<ffi::PromptLogprobsOutput, GenerationError>;
 
+// A job can move between the inbox and the driver's local queue several times.
+// Keep its gauge with the job so cancellation, shutdown and faults release it too.
+struct ScoringActivity {
+    metrics: Arc<FrontendMetrics>,
+    running: bool,
+}
+
+impl ScoringActivity {
+    fn queued(metrics: &Arc<FrontendMetrics>) -> Self {
+        metrics.state.lock().unwrap_or_else(|e| e.into_inner()).scoring_queued += 1;
+        Self { metrics: Arc::clone(metrics), running: false }
+    }
+
+    fn start(&mut self) {
+        let mut m = self.metrics.state.lock().unwrap_or_else(|e| e.into_inner());
+        m.scoring_queued -= 1;
+        m.scoring_active += 1;
+        self.running = true;
+    }
+}
+
+impl Drop for ScoringActivity {
+    fn drop(&mut self) {
+        let mut m = self.metrics.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.running {
+            m.scoring_active -= 1;
+        } else {
+            m.scoring_queued -= 1;
+        }
+    }
+}
+
 struct PromptLogprobsJob {
+    activity: ScoringActivity,
     prompt_ids: Vec<i32>,
     opts: ffi::Ds41SubmitOpts,
     want_next: bool,
@@ -2776,6 +2809,8 @@ enum CompletionCause {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FrontendMetricsSnapshot {
+    scoring_queued: u64,
+    scoring_active: u64,
     prompt_tokens_total: u64,
     completed_ok: u64,
     completed_cancelled: u64,
@@ -3371,6 +3406,7 @@ impl EngineDriver {
                 return record_err(GenerationError::EngineError(frc));
             }
             guard.prompt_logprobs.push_back(PromptLogprobsJob {
+                activity: ScoringActivity::queued(&self.frontend_metrics),
                 prompt_ids,
                 opts,
                 want_next,
@@ -3915,7 +3951,7 @@ fn driver_loop(
         let mut scoring_waiting_for_drain = false;
         let mut scored = false;
         let mut returned: Vec<Arc<AtomicBool>> = Vec::new(); // the submits that wait in the inbox meanwhile
-        while let Some(lp_job) = pending_prompt_logprobs.pop_front() {
+        while let Some(mut lp_job) = pending_prompt_logprobs.pop_front() {
             if lp_job.cancelled.load(Ordering::Acquire) {
                 continue;
             }
@@ -3943,12 +3979,14 @@ fn driver_loop(
                 queue.pending.store(true, Ordering::Release);
                 guard.scoring = Some(Arc::clone(&lp_job.cancelled));
             }
+            lp_job.activity.start();
             let res = engine.prompt_logprobs_ex_cancellable(
                 &lp_job.prompt_ids,
                 &lp_job.opts,
                 lp_job.want_next,
                 &lp_job.cancelled,
             );
+            drop(lp_job.activity);
             let fatal_rc = matches!(res, Err(ffi::DS41_ERR_INTERNAL)).then_some(ffi::DS41_ERR_INTERNAL);
             scored = true;
             slot_membership_changed = true;
@@ -6843,6 +6881,14 @@ fn append_histogram_prometheus(
 /// Frontend request counters and latency histograms (`ds41-serve` pre-queue submit -> frontend token receipt).
 fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
     let mut out = String::with_capacity(2800);
+    let _ = writeln!(
+        out,
+        "# HELP ds41_scoring_queued Prompt logprob jobs waiting for the engine.\n\
+         # TYPE ds41_scoring_queued gauge\nds41_scoring_queued {}\n\
+         # HELP ds41_scoring_active Prompt logprob jobs executing in the engine.\n\
+         # TYPE ds41_scoring_active gauge\nds41_scoring_active {}",
+        m.scoring_queued, m.scoring_active
+    );
     let _ = writeln!(
         out,
         "# HELP ds41_prompt_tokens_total Total prompt tokens admitted to the inference engine across HTTP API requests.\n\
@@ -14793,6 +14839,31 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         });
         assert_eq!(driver.queue_depth(), 0);
         assert!(driver.is_healthy());
+    }
+
+    #[test]
+    fn scoring_gauges_cover_waiting_running_and_shutdown() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let metrics = || handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
+        std::thread::scope(|s| {
+            let score = || driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false);
+            let first = s.spawn(score);
+            wait_for("scoring runs", || engine.mock_scorings() == 1);
+            let second = s.spawn(score);
+            wait_for("another scoring waits", || driver.frontend_metrics.snapshot().scoring_queued == 1);
+            let held = metrics();
+            assert!(stops_at_once(&driver, &engine));
+            assert!(first.join().unwrap().is_err());
+            assert!(second.join().unwrap().is_err());
+            assert!(held.contains("ds41_scoring_active 1\n"));
+            assert!(held.contains("ds41_scoring_queued 1\n"));
+            assert!(held.contains("ds41_queue_depth 0\n"));
+        });
+        let drained = metrics();
+        assert!(drained.contains("ds41_scoring_active 0\n"));
+        assert!(drained.contains("ds41_scoring_queued 0\n"));
     }
 
     #[test]
